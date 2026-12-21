@@ -7,8 +7,6 @@ import { WebGLVirusRenderer } from './webgl_renderer.js';
 async function boot() {
   const statusEl = document.getElementById('loading');
   const canvas = document.getElementById('glcanvas');
-  const toolbar = document.getElementById('toolbar');
-  const helpModal = document.getElementById('help-modal');
 
   try {
     const assets = await VirusAssets.load();
@@ -46,17 +44,7 @@ async function boot() {
     let demoEdge = false, kbdEdge = false;
     let lastClientX = null, lastClientY = null;
 
-    const btnHD = document.getElementById('btn-hd');
-    const btnDemo = document.getElementById('btn-demo');
-    const btnAudio = document.getElementById('btn-audio');
-    const btnHelp = document.getElementById('btn-help');
-    const btnFS = document.getElementById('btn-fs');
-    const btnCloseHelp = document.getElementById('btn-close-help');
-
     function syncButtons() {
-      if (btnHD) btnHD.textContent = renderer.hdMode ? '2026 HD' : '1988 Classic';
-      if (btnDemo) btnDemo.textContent = game.demoMode ? 'Demo: ON' : 'Demo';
-      if (btnAudio) btnAudio.textContent = audio.muted ? 'Audio: OFF' : 'Audio: ON';
       document.title = renderer.hdMode
         ? 'Virus (Zarch) — 2026 HD WebGL2'
         : 'Virus (Zarch) — Classic 1988';
@@ -72,7 +60,6 @@ async function boot() {
     canvas.addEventListener('mousedown', (e) => {
       e.preventDefault();
       unlockAudio();
-      if (helpModal && !helpModal.hidden) return;
       if (e.button === 0) lmb = true;
       else if (e.button === 2) rmb = true;
       else if (e.button === 1) midBtn = true;
@@ -109,7 +96,6 @@ async function boot() {
 
     document.addEventListener('pointerlockchange', () => {
       const locked = document.pointerLockElement === canvas;
-      if (toolbar) toolbar.classList.toggle('hidden', locked);
       if (!locked) { lmb = false; rmb = false; }
     });
 
@@ -191,8 +177,6 @@ async function boot() {
       } else if (e.code === 'KeyF') {
         if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
         else document.exitFullscreen?.().catch(() => {});
-      } else if (e.code === 'Escape' && helpModal && !helpModal.hidden) {
-        helpModal.hidden = true;
       }
     });
 
@@ -203,35 +187,6 @@ async function boot() {
     window.addEventListener('blur', () => {
       held.clear();
       lmb = false; rmb = false; midBtn = false;
-    });
-
-    // Floating toolbar buttons
-    if (btnHD) btnHD.addEventListener('click', (e) => {
-      e.stopPropagation(); unlockAudio();
-      renderer.hdMode = !renderer.hdMode; syncButtons();
-    });
-    if (btnDemo) btnDemo.addEventListener('click', (e) => {
-      e.stopPropagation(); unlockAudio();
-      if (game.mode === GameMode.playing) game.demoMode = !game.demoMode;
-      else game.startNewGame(true);
-      syncButtons();
-    });
-    if (btnAudio) btnAudio.addEventListener('click', (e) => {
-      e.stopPropagation(); unlockAudio();
-      audio.setMuted(!audio.muted); syncButtons();
-    });
-    if (btnFS) btnFS.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
-      else document.exitFullscreen?.().catch(() => {});
-    });
-    if (btnHelp && helpModal) btnHelp.addEventListener('click', (e) => {
-      e.stopPropagation();
-      helpModal.hidden = !helpModal.hidden;
-    });
-    if (btnCloseHelp && helpModal) btnCloseHelp.addEventListener('click', (e) => {
-      e.stopPropagation();
-      helpModal.hidden = true;
     });
 
     // HTML5 Gamepad API (PS5 DualSense / Xbox controller with calibrated flight & low-pass smoothing)

@@ -41,86 +41,11 @@
       font-size: 16px; letter-spacing: 0.08em; color: #8ad0ff; background: #040714;
       z-index: 20;
     }
-    #toolbar {
-      position: fixed; right: 14px; bottom: 14px; z-index: 10;
-      display: flex; gap: 6px; padding: 5px 7px;
-      background: rgba(10, 14, 24, 0.90);
-      border-top: 2px solid #8a9eba;
-      border-left: 2px solid #8a9eba;
-      border-right: 2px solid #04070e;
-      border-bottom: 2px solid #04070e;
-      transition: opacity 0.2s ease;
-    }
-    #toolbar.hidden { opacity: 0; pointer-events: none; }
-    #toolbar button {
-      appearance: none;
-      border-top: 1px solid #6b7f9c; border-left: 1px solid #6b7f9c;
-      border-right: 1px solid #050810; border-bottom: 1px solid #050810;
-      background: #141d2e; color: #e8f0fa;
-      font: 700 11px/1 ui-monospace, Menlo, monospace;
-      padding: 6px 9px; cursor: pointer;
-      letter-spacing: 0.06em; text-transform: uppercase;
-    }
-    #toolbar button:hover {
-      background: #21304d;
-      border-top-color: #34ea64; border-left-color: #34ea64;
-    }
-    #help-modal {
-      position: fixed; inset: 0; z-index: 30;
-      display: flex; align-items: center; justify-content: center;
-      background: rgba(2, 5, 12, 0.72);
-    }
-    #help-modal[hidden] { display: none; }
-    .help-card {
-      width: min(470px, 92vw); padding: 20px 24px;
-      background: #0a0f1c;
-      border-top: 2px solid #8a9eba; border-left: 2px solid #8a9eba;
-      border-right: 2px solid #03050a; border-bottom: 2px solid #03050a;
-      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.75);
-      font-family: ui-monospace, Menlo, monospace;
-    }
-    .help-card h2 { margin: 0 0 12px; font-size: 15px; color: #34ea64; letter-spacing: 0.08em; text-transform: uppercase; }
-    .help-card ul { list-style: none; padding: 0; margin: 0 0 16px; font-size: 12px; line-height: 1.8; }
-    .help-card kbd {
-      display: inline-block; padding: 1px 6px; margin-right: 4px;
-      background: #172136; border: 1px solid #6b7f9c;
-      font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: #ffe055;
-    }
-    .help-card .close-btn {
-      width: 100%; padding: 8px;
-      border-top: 1px solid #68f58a; border-left: 1px solid #68f58a;
-      border-right: 1px solid #0a3616; border-bottom: 1px solid #0a3616;
-      background: #177a32; color: #fff; font: 700 12px/1 ui-monospace, Menlo, monospace;
-      letter-spacing: 0.08em; text-transform: uppercase; cursor: pointer;
-    }
   </style>
 </head>
 <body>
   <canvas id="glcanvas"></canvas>
   <div id="loading">LOADING VIRUS (ZARCH) WEBGL2...</div>
-  <div id="toolbar">
-    <button id="btn-hd" title="Toggle 2026 HD / 1988 Classic (H)">2026 HD</button>
-    <button id="btn-demo" title="Toggle Demo Autopilot (D)">Demo</button>
-    <button id="btn-audio" title="Mute / Unmute Paula Audio (S)">Audio: ON</button>
-    <button id="btn-fs" title="Toggle Fullscreen (F)">Fullscreen</button>
-    <button id="btn-help" title="Controls">?</button>
-  </div>
-  <div id="help-modal" hidden>
-    <div class="help-card">
-      <h2>Virus (Zarch, 1988) — Controls</h2>
-      <ul>
-        <li><kbd>Mouse</kbd> Click canvas to lock mouse &amp; steer pitch/yaw (<kbd>Esc</kbd> or <kbd>Tab</kbd> releases)</li>
-        <li><kbd>Left Click</kbd> / <kbd>Shift</kbd> / <kbd>/</kbd> Thruster (land gently on the "H" pad to refuel)</li>
-        <li><kbd>Right Click</kbd> / <kbd>Ctrl</kbd> / <kbd>X</kbd> Autocannon</li>
-        <li><kbd>M</kbd> / <kbd>Middle Click</kbd> / <kbd>Enter</kbd> Homing Missile</li>
-        <li><kbd>K</kbd> Keyboard flight (<kbd>A</kbd>/<kbd>Z</kbd> or <kbd>↑</kbd>/<kbd>↓</kbd> pitch, <kbd>,</kbd>/<kbd>.</kbd> or <kbd>←</kbd>/<kbd>→</kbd> yaw)</li>
-        <li><kbd>Gamepad</kbd> DualSense / Xbox: Left Stick steer, <kbd>R2</kbd>/<kbd>✕</kbd> Thrust, <kbd>L2</kbd>/<kbd>□</kbd> Fire, <kbd>R1</kbd>/<kbd>○</kbd> Missile, <kbd>D-Right</kbd> Cheat</li>
-        <li><kbd>H</kbd> Toggle <strong>2026 HD</strong> ↔ <strong>1988 Classic</strong> · <kbd>B</kbd> Bloom · <kbd>G</kbd> Soft Shadows · <kbd>C</kbd> Cheat Mode</li>
-        <li><kbd>D</kbd> Demo Autopilot · <kbd>P</kbd> Pause · <kbd>S</kbd> Audio · <kbd>F</kbd> Fullscreen</li>
-      </ul>
-      <button class="close-btn" id="btn-close-help">Back to Flight</button>
-    </div>
-  </div>
   <!-- BUNDLE_SCRIPT -->
   <script type="module" src="js/main.js"></script>
 </body>
