@@ -198,8 +198,75 @@ inline float3 computePointLight(float3 worldCamPos, float3 N, float3 V, float3 l
 }
 
 // ============================================================================
-// 1. 2026 HD Atmospheric Sky Dome (Horizon scatter, twilight, ringed planet, twinkling stars)
+// 1. SIGGRAPH #3: Physically-Based Rayleigh + Mie Atmosphere & Exponential Height Fog
+//    (Bruneton & Neyret 2008 / Hillaire SIGGRAPH 2020)
 // ============================================================================
+
+inline float henyeyGreenstein(float cosTheta, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 0.04);
+    return (1.0 - g2) / (4.0 * 3.14159265 * pow(denom, 1.5));
+}
+
+inline float3 evaluateAtmosphere(float3 rayDir, float3 sunDir) {
+    // Virus Y points DOWN -> upness is -rayDir.y
+    float upness = max(-rayDir.y, 0.0);
+    // Chapman-like optical airmass: dense twilight glow near horizon, cosmic deep indigo at zenith
+    float airmass = 1.0 / (upness + 0.085);
+
+    // Wavelength-dependent Rayleigh scattering (lambda^-4 -> rich twilight sapphire / deep indigo)
+    float3 betaR = float3(0.038, 0.095, 0.245);
+    float3 zenithDeep = float3(0.006, 0.011, 0.036);
+    float3 rayleigh = zenithDeep + betaR * (1.0 - exp(-0.15 * airmass));
+
+    // Twilight Mie forward scattering (Henyey-Greenstein) — warm amber-rose dusk glow without blowing out!
+    float3 mieSun = normalize(float3(sunDir.x * 0.95, -0.055, 0.82));
+    float cosTheta = dot(rayDir, mieSun);
+    float miePhase = henyeyGreenstein(cosTheta, 0.68);
+    float3 mieGlow = float3(0.95, 0.42, 0.22) * miePhase * exp(-upness * 5.8) * 0.44;
+
+    // Subtle warm violet-rose twilight belt right along the planetary limb
+    float limb = exp(-upness * 16.0);
+    float3 limbTint = float3(0.085, 0.058, 0.115) * limb;
+
+    return rayleigh + mieGlow + limbTint;
+}
+
+inline float3 applyAerialPerspective(
+    float3 lit,
+    float3 camPos,
+    float worldElev,
+    float camY,
+    float3 sunDir,
+    float4 fogParams,
+    float dim
+) {
+    float dist = length(camPos);
+    float3 rayDir = camPos / max(dist, 1.0);
+    // Match exact horizon scatter color so distant terrain melts invisibly into the sky dome
+    float3 horizRay = normalize(float3(rayDir.x, min(rayDir.y, -0.008), rayDir.z));
+    float3 atmosCol = evaluateAtmosphere(horizRay, sunDir) * dim;
+
+    // 1. Exponential Height-Based Valley Mist (delicate twilight haze over low bays; crisp peaks!)
+    float camElev = max(0.0, 1376.0 - camY);
+    float fragElev = max(0.0, worldElev);
+    const float hFalloff = 0.0095;
+    float heightDensity = 0.5 * (exp(-camElev * hFalloff) + exp(-fragElev * hFalloff));
+    float valleyBoost = smoothstep(220.0, 0.0, fragElev);
+    float distRamp = smoothstep(2000.0, 8600.0, dist);
+    float valleyMist = clamp(heightDensity * (0.40 + 0.60 * valleyBoost) * distRamp * 0.34, 0.0, 0.40);
+
+    // 2. Far-distance aerial perspective transmittance
+    float farF = clamp((dist - fogParams.x) / max(fogParams.y - fogParams.x, 1.0), 0.0, 1.0);
+    float totalFog = clamp(1.0 - (1.0 - valleyMist) * (1.0 - farF * farF), 0.0, 1.0);
+
+    // Subtle warm Mie in-scattering when looking toward the twilight sun azimuth
+    float3 mieSun = normalize(float3(sunDir.x * 0.95, -0.055, 0.82));
+    float sunInScatter = pow(max(dot(rayDir, mieSun), 0.0), 6.0);
+    float3 mistCol = atmosCol + float3(0.14, 0.07, 0.04) * sunInScatter * valleyMist * dim;
+
+    return mix(lit, mistCol, totalFog);
+}
 
 struct OutSky {
     float4 pos [[position]];
@@ -218,32 +285,36 @@ fragment float4 fragment_sky_hd(OutSky in [[stage_in]],
                                 constant Uniforms3D& u [[buffer(1)]]) {
     float aspect = max(u.cameraInfo.z, 0.5);
     float t = u.fogParams.w;
-    // Horizon sits at ndc.y = +0.14
-    float h = clamp((in.ndc.y - 0.10) / 0.90, 0.0, 1.0);
-    float below = clamp((0.10 - in.ndc.y) * 4.0, 0.0, 1.0);
-
-    // Rich cosmic indigo zenith -> deep twilight sapphire -> subtle atmospheric horizon glow
-    float3 zenith = float3(0.012, 0.018, 0.055);
-    float3 midSky = float3(0.032, 0.062, 0.145);
-    float3 horizon = u.fogColor.rgb * 1.18 + float3(0.04, 0.035, 0.05);
-    float3 sky = mix(horizon, midSky, smoothstep(0.0, 0.32, h));
-    sky = mix(sky, zenith, smoothstep(0.24, 0.92, h));
-
-    // Warm sun-side atmospheric scatter near right horizon
-    float2 sunScreen = float2(0.58, 0.13);
-    float2 pAspect = float2(in.ndc.x * aspect, in.ndc.y);
-    float sunGlow = exp(-length(pAspect - float2(sunScreen.x * aspect, sunScreen.y)) * 2.4);
-    sky += float3(0.18, 0.11, 0.07) * sunGlow * (1.0 - below);
-
-    // Faint diagonal nebula / Milky Way dust band (continuous unwrapped sky scroll in flashPos.w? No: use sunDir.w!)
     float skyScroll = u.sunDir.w;
-    float nebCoord = (in.ndc.x * 0.7 + in.ndc.y * 1.1) * 3.0 + skyScroll * 0.0012;
-    float neb = fbm2(float2(nebCoord, in.ndc.y * 2.8 - in.ndc.x * 1.4));
-    float nebMask = smoothstep(0.15, 0.65, h) * smoothstep(0.42, 0.80, neb);
-    sky += float3(0.04, 0.055, 0.12) * nebMask;
 
-    // Crisp multi-layer twinkling procedural starfield (only above horizon)
-    if (h > 0.02) {
+    // Reconstruct exact 3D camera view ray matching makeVirusProjection (fy=2.56, cy=0.14, Y-down)
+    float fy = 2.56;
+    float fx = fy / aspect;
+    float3 rayDir = normalize(float3(in.ndc.x / fx, -(in.ndc.y - 0.14) / fy, 1.0));
+    float upness = max(-rayDir.y, 0.0);
+
+    // Physically-based Rayleigh + Mie atmospheric scattering
+    float3 sky = evaluateAtmosphere(rayDir, u.sunDir.xyz);
+
+    // Subtle high-altitude backlit twilight cirrus clouds (projected onto curved upper-atmosphere plane)
+    if (upness > 0.015) {
+        float2 cloudUV = rayDir.xz / (upness + 0.12) * 0.55;
+        cloudUV.x += skyScroll * 0.0045 + t * 0.004;
+        cloudUV.y += t * 0.0018;
+        float c1 = fbm2(cloudUV * 2.2);
+        float c2 = fbm2(cloudUV * 4.7 + float2(c1 * 1.4, -c1 * 0.9));
+        float wisps = smoothstep(0.46, 0.78, c1 * 0.65 + c2 * 0.35);
+        // Fade wisps gently near horizon and overhead so sky remains clean & open
+        float wMask = wisps * smoothstep(0.015, 0.14, upness) * smoothstep(0.55, 0.12, upness);
+        float3 mieSun = normalize(float3(u.sunDir.x * 0.95, -0.055, 0.82));
+        float sunEdge = pow(max(dot(rayDir, mieSun), 0.0), 3.0);
+        float3 cloudCol = mix(float3(0.09, 0.13, 0.26), float3(0.46, 0.28, 0.22), sunEdge * 0.85);
+        sky = mix(sky, sky + cloudCol * 0.55, wMask * 0.65);
+    }
+
+    // Crisp multi-layer twinkling procedural starfield attenuated realistically by horizon airmass
+    float starVis = smoothstep(0.03, 0.20, upness);
+    if (starVis > 0.01) {
         float camScroll = skyScroll * 0.015;
         for (int layer = 0; layer < 2; layer++) {
             float scale = (layer == 0) ? 46.0 : 92.0;
@@ -257,13 +328,13 @@ fragment float4 fragment_sky_hd(OutSky in [[stage_in]],
                 float twinkle = 0.72 + 0.28 * sin(t * (2.5 + rnd * 5.0) + rnd * 62.8);
                 float core = smoothstep(layer == 0 ? 0.11 : 0.08, 0.0, d) * twinkle;
                 float3 starTint = mix(float3(0.75, 0.88, 1.0), float3(1.0, 0.92, 0.76), fract(rnd * 37.0));
-                sky += starTint * core * smoothstep(0.02, 0.22, h) * (layer == 0 ? 1.05 : 0.75);
+                sky += starTint * core * starVis * (layer == 0 ? 1.15 : 0.80);
             }
         }
     }
 
-    sky *= u.cameraInfo.w; // slight dim on non-playing palettes
-    return float4(sky, 1.0);
+    sky *= u.cameraInfo.w;
+    return float4(max(sky, 0.0), 1.0);
 }
 
 // ============================================================================
@@ -560,11 +631,8 @@ fragment float4 fragment_terrain_hd(
     float3 lit = albedo * (ambient + sunLight + dynLight) + specCol + emissive;
     lit *= u.cameraInfo.w;
 
-    // Smooth atmospheric perspective fog blending seamlessly into the twilight sky dome
-    float dist = length(in.camPos);
-    float f = clamp((dist - u.fogParams.x) / max(u.fogParams.y - u.fogParams.x, 1.0), 0.0, 1.0);
-    float3 fogCol = u.fogColor.rgb * u.cameraInfo.w;
-    float3 finalRgb = mix(lit, fogCol, f * f);
+    // Physically-based Rayleigh/Mie aerial perspective + exponential valley height fog!
+    float3 finalRgb = applyAerialPerspective(lit, in.camPos, elev, u.cameraInfo.x, u.sunDir.xyz, u.fogParams, u.cameraInfo.w);
 
     return float4(max(finalRgb, 0.0), 1.0);
 }
@@ -657,9 +725,9 @@ fragment float4 fragment_model_hd(
     float3 lit = albedo * (ambient + sunLight + dynLight) + specCol * 1.25 + rimCol + skyEnv + albedo * (emissiveAmt * 2.1);
     lit *= u.cameraInfo.w;
 
-    float dist = length(in.camPos);
-    float f = clamp((dist - u.fogParams.x) / max(u.fogParams.y - u.fogParams.x, 1.0), 0.0, 1.0);
-    float3 finalRgb = mix(lit, u.fogColor.rgb * u.cameraInfo.w, f * f);
+    float worldY = in.camPos.y + u.cameraInfo.x;
+    float worldElev = 1376.0 - worldY;
+    float3 finalRgb = applyAerialPerspective(lit, in.camPos, worldElev, u.cameraInfo.x, u.sunDir.xyz, u.fogParams, u.cameraInfo.w);
     return float4(max(finalRgb, 0.0), 1.0);
 }
 
