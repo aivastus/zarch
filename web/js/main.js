@@ -99,43 +99,77 @@ async function boot() {
       if (!locked) { lmb = false; rmb = false; }
     });
 
-    // Touch controls for mobile / iPad browsers
-    let touchId = null, lastTouchX = 0, lastTouchY = 0;
+    // Multi-touch controls for iPhone / iPad browsers:
+    // - Top-right & bottom-right corners: autocannon (ordinary shots)
+    // - Top-left & bottom-left corners: homing missile
+    // - Center / elsewhere: steer pitch/yaw & thrust (simultaneous multi-touch supported!)
+    const activeTouches = new Map();
+    let touchThrust = false, touchFire = false, touchMissile = false, touchStartPulse = false;
+
+    function classifyTouchRole(clientX, clientY) {
+      const rect = canvas.getBoundingClientRect();
+      const nx = (clientX - rect.left) / Math.max(rect.width, 1);
+      const ny = (clientY - rect.top) / Math.max(rect.height, 1);
+      const isCornerY = (ny <= 0.34 || ny >= 0.66);
+      if (isCornerY && nx >= 0.74) return 'fire';
+      if (isCornerY && nx <= 0.26) return 'missile';
+      return 'steer';
+    }
+
+    function syncTouchFlags() {
+      touchThrust = false;
+      touchFire = false;
+      touchMissile = false;
+      for (const info of activeTouches.values()) {
+        if (info.role === 'steer') touchThrust = true;
+        else if (info.role === 'fire') touchFire = true;
+        else if (info.role === 'missile') touchMissile = true;
+      }
+    }
+
     canvas.addEventListener('touchstart', (e) => {
       e.preventDefault();
       unlockAudio();
-      if (game.mode !== GameMode.playing || game.demoMode) {
-        lmb = true;
-        setTimeout(() => { lmb = false; }, 120);
+      if (game.paused) {
+        game.paused = false;
         return;
       }
-      if (e.touches.length === 1) {
-        const t = e.touches[0];
-        touchId = t.identifier;
-        lastTouchX = t.clientX;
-        lastTouchY = t.clientY;
-        lmb = true;
-      } else if (e.touches.length >= 2) {
-        rmb = true;
+      if (game.mode !== GameMode.playing || game.demoMode) {
+        touchStartPulse = true;
+        return;
       }
+      for (const t of e.changedTouches) {
+        const role = classifyTouchRole(t.clientX, t.clientY);
+        activeTouches.set(t.identifier, { role, x: t.clientX, y: t.clientY });
+      }
+      syncTouchFlags();
     }, { passive: false });
 
     canvas.addEventListener('touchmove', (e) => {
       e.preventDefault();
-      for (const t of e.touches) {
-        if (t.identifier === touchId) {
-          mouseAccX += (t.clientX - lastTouchX) * 0.6;
-          mouseAccY += (t.clientY - lastTouchY) * 0.6;
-          lastTouchX = t.clientX;
-          lastTouchY = t.clientY;
+      for (const t of e.changedTouches) {
+        const info = activeTouches.get(t.identifier);
+        if (!info) continue;
+        if (info.role === 'steer') {
+          mouseAccX += (t.clientX - info.x) * 0.6;
+          mouseAccY += (t.clientY - info.y) * 0.6;
         }
+        info.x = t.clientX;
+        info.y = t.clientY;
       }
     }, { passive: false });
 
-    canvas.addEventListener('touchend', (e) => {
-      if (e.touches.length < 2) rmb = false;
-      if (e.touches.length === 0) { lmb = false; touchId = null; }
-    });
+    function onTouchEndOrCancel(e) {
+      e.preventDefault();
+      unlockAudio(); // iOS Safari frequently completes AudioContext unlock on touchend
+      for (const t of e.changedTouches) {
+        activeTouches.delete(t.identifier);
+      }
+      syncTouchFlags();
+    }
+    canvas.addEventListener('touchend', onTouchEndOrCancel, { passive: false });
+    canvas.addEventListener('touchcancel', onTouchEndOrCancel, { passive: false });
+    window.addEventListener('click', unlockAudio);
 
     window.addEventListener('keydown', (e) => {
       unlockAudio();
@@ -255,16 +289,16 @@ async function boot() {
       const inp = {
         mouseDx: dx,
         mouseDy: dy,
-        lmb,
-        rmb,
+        lmb: lmb || touchThrust || touchStartPulse,
+        rmb: rmb || touchFire,
         keyPitchUp: held.has('KeyA') || held.has('ArrowUp'),
         keyPitchDn: held.has('KeyZ') || held.has('ArrowDown'),
         keyYawL: held.has('Comma') || held.has('ArrowLeft'),
         keyYawR: held.has('Period') || held.has('ArrowRight'),
-        keyThrust: held.has('Slash') || held.has('ShiftLeft') || held.has('ShiftRight') || !!gp.thrust,
-        keyFire: held.has('ControlLeft') || held.has('ControlRight') || held.has('KeyX') || !!gp.fire,
-        keyMissile: held.has('KeyM') || held.has('Enter') || midBtn || !!gp.missile,
-        keySpace: held.has('Space') || !!gp.space,
+        keyThrust: held.has('Slash') || held.has('ShiftLeft') || held.has('ShiftRight') || !!gp.thrust || touchThrust,
+        keyFire: held.has('ControlLeft') || held.has('ControlRight') || held.has('KeyX') || !!gp.fire || touchFire,
+        keyMissile: held.has('KeyM') || held.has('Enter') || midBtn || !!gp.missile || touchMissile,
+        keySpace: held.has('Space') || !!gp.space || touchStartPulse,
         keyDemo: demoEdge,
         keyKeyboardMode: kbdEdge,
         gamepadActive: gp.active && (Math.hypot(gp.stickX, gp.stickY) > 0.02 || gp.thrust || gp.fire || gp.missile),
@@ -273,6 +307,7 @@ async function boot() {
       };
       demoEdge = false;
       kbdEdge = false;
+      touchStartPulse = false;
       return inp;
     }
 

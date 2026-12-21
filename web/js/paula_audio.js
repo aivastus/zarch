@@ -21,30 +21,63 @@ export class PaulaAudioEngine {
     this.muted = false;
     this.ctx = null;
     this.node = null;
+    this.keepAliveSrc = null;
+    this.keepAliveGain = null;
     this.sampleRate = 44100;
   }
 
   ensureStarted() {
-    if (this.ctx) {
-      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
-      return;
-    }
+    // Allow game audio on iOS 17+ even when hardware silent switch is toggled
+    try {
+      if (navigator.audioSession && navigator.audioSession.type !== 'playback') {
+        navigator.audioSession.type = 'playback';
+      }
+    } catch (_) {}
+
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
+
+    if (!this.ctx) {
+      try {
+        const ctx = new AC();
+        this.ctx = ctx;
+        this.sampleRate = ctx.sampleRate || 44100;
+        // iOS Safari requires >=1 input channel connected to a live source so WebKit never culls onaudioprocess
+        const bufSize = 1024;
+        const node = ctx.createScriptProcessor(bufSize, 1, 2);
+        node.onaudioprocess = (ev) => {
+          const outL = ev.outputBuffer.getChannelData(0);
+          const outR = ev.outputBuffer.getChannelData(1);
+          this.render(outL, outR, outL.length);
+        };
+        const gain = ctx.createGain();
+        gain.gain.value = 0.0;
+        if (typeof ctx.createConstantSource === 'function') {
+          const src = ctx.createConstantSource();
+          src.offset.value = 0.0;
+          src.connect(gain);
+          src.start(0);
+          this.keepAliveSrc = src;
+        }
+        gain.connect(node);
+        node.connect(ctx.destination);
+        this.keepAliveGain = gain;
+        this.node = node;
+      } catch (_) {
+        return;
+      }
+    }
+
+    // Unlock/resume on iOS Safari (handles both 'suspended' and 'interrupted' states!)
     try {
-      const ctx = new AC();
-      this.ctx = ctx;
-      this.sampleRate = ctx.sampleRate || 44100;
-      const bufSize = 1024;
-      const node = ctx.createScriptProcessor(bufSize, 0, 2);
-      node.onaudioprocess = (ev) => {
-        const outL = ev.outputBuffer.getChannelData(0);
-        const outR = ev.outputBuffer.getChannelData(1);
-        this.render(outL, outR, outL.length);
-      };
-      node.connect(ctx.destination);
-      this.node = node;
-      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      if (this.ctx.state !== 'running') {
+        this.ctx.resume().catch(() => {});
+        const silentBuf = this.ctx.createBuffer(1, 1, this.sampleRate);
+        const unlockSrc = this.ctx.createBufferSource();
+        unlockSrc.buffer = silentBuf;
+        unlockSrc.connect(this.ctx.destination);
+        unlockSrc.start(0);
+      }
     } catch (_) {}
   }
 

@@ -1708,7 +1708,7 @@ export class WebGLVirusRenderer {
       const fade = game.paletteIndex > 0 ? Math.max(0.05, 1.0 - game.paletteIndex / 10.0) : 1.0;
       this.drawTexturedFullscreen(this.titleTexture, [fade, fade, fade, 1.0], aspect, this.hdMode);
       if (this.hdMode) {
-        this.addCenteredHudText(160, 186, 7.6, [1.0, 0.92, 0.45, 0.95], 'PRESS SPACE OR CLICK');
+        this.addCenteredHudText(160, 186, 7.6, [1.0, 0.92, 0.45, 0.95], 'PRESS TO PLAY');
         this.flush2DOverlay();
       }
     } else if (game.mode === 1) {
@@ -1724,7 +1724,7 @@ export class WebGLVirusRenderer {
       }
       this.addHudBar(game, true);
       if (!game.menuExiting) {
-        this.addCenteredHudText(160, 166, 7.8, [1, 1, 1, 1], 'CLICK OR SPACE TO PLAY');
+        this.addCenteredHudText(160, 166, 7.8, [1, 1, 1, 1], 'PRESS TO PLAY');
         this.addCenteredHudText(160, 180, 7.0, [0.68, 0.86, 1.0, 1], 'D: DEMO   H: 2026 HD   S: AUDIO');
       }
       this.flush2DOverlay();
@@ -1747,7 +1747,7 @@ export class WebGLVirusRenderer {
         this.addHudText(50, y, 7.2, this.assets.colorRGBA(7), String(e.score).padStart(6, ' '));
         this.addHudText(124, y, 7.2, [0.92, 0.95, 1.0, 1], e.name);
       }
-      this.addCenteredHudText(160, 176, 7.0, [1, 1, 1, 1], 'PRESS SPACE OR CLICK');
+      this.addCenteredHudText(160, 176, 7.0, [1, 1, 1, 1], 'PRESS TO PLAY');
       this.flush2DOverlay();
     }
   }
@@ -2744,19 +2744,19 @@ export class WebGLVirusRenderer {
       this.addHudText(82, by + 34, 7.6, [1.0, 0.30, 0.35, 1], `INFECTED:   ${game.tallyInfected}`);
       this.addHudText(82, by + 48, 7.6, [0.25, 0.95, 0.45, 1], `UNINFECTED: ${game.tallyUninfected}`);
       this.addHudText(82, by + 68, 7.6, [1.0, 0.90, 0.32, 1], `BONUS:      ${game.tallyBonus}`);
-      if (game.tallyRemaining <= 0) this.addCenteredHudText(160, by + 94, 6.8, [0.86, 0.94, 1.0, 1], 'PRESS SPACE OR CLICK');
+      if (game.tallyRemaining <= 0) this.addCenteredHudText(160, by + 94, 6.8, [0.86, 0.94, 1.0, 1], 'PRESS TO PLAY');
     } else if (game.mode === 5 || (!game.cheatInfiniteLives && game.mode === 3 && game.lives <= 1 && game.modeTimer >= 16)) {
       const bx = 88, by = 84, bw = 144, bh = 28;
       if (this.hdMode) this.addVirusBevelPanel(bx, by, bw, bh, [1.0, 0.24, 0.24, 0.95]);
       else this.addRect(bx, by, bw, bh, [0.03, 0.04, 0.10, 0.86]);
       this.addCenteredHudText(160, by + 8.5, 10.6, [1, 0.30, 0.25, 1], 'GAME OVER');
-      if (game.mode === 5) this.addCenteredHudText(160, 174, 7.2, [1, 1, 1, 1], 'PRESS SPACE OR CLICK');
+      if (game.mode === 5) this.addCenteredHudText(160, 174, 7.2, [1, 1, 1, 1], 'PRESS TO PLAY');
     } else if (game.demoMode) {
       if (this.hdMode) {
         this.addVirusBevelPanel(84, 182, 152, 15, [1.0, 0.84, 0.22, 0.85]);
-        this.addCenteredHudText(160, 186.2, 6.8, [1.0, 0.90, 0.30, 1.0], 'DEMO - CLICK TO PLAY');
+        this.addCenteredHudText(160, 186.2, 6.8, [1.0, 0.90, 0.30, 1.0], 'DEMO - PRESS TO PLAY');
       } else {
-        this.addCenteredHudText(160, 188, 8.0, this.assets.colorRGBA(7), 'DEMO - CLICK TO PLAY');
+        this.addCenteredHudText(160, 188, 8.0, this.assets.colorRGBA(7), 'DEMO - PRESS TO PLAY');
       }
     }
   }

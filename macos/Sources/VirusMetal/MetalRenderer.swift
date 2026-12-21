@@ -1989,7 +1989,7 @@ final class MetalRenderer {
             drawTexturedFullscreen(enc: enc, texture: titleTexture, tint: tint, aspect: aspect, useTitleHD: hdMode)
             if hdMode {
                 // Subtle clean prompt at bottom of remastered title
-                addHudText(104, 188, color: SIMD4<Float>(1.0, 0.92, 0.45, 0.92), text: "PRESS SPACE OR CLICK")
+                addCenteredHudText(y: 186, size: 7.6, color: SIMD4<Float>(1.0, 0.92, 0.45, 0.95), text: "PRESS TO PLAY")
                 flush2DOverlay(enc: enc)
             }
 
@@ -2008,8 +2008,8 @@ final class MetalRenderer {
 
             addHudBar(game: game, fullWidth: true)
             if !game.menuExiting {
-                addHudText(72, 166, color: SIMD4<Float>(1, 1, 1, 1), text: "CLICK OR SPACE TO PLAY")
-                addHudText(52, 180, color: SIMD4<Float>(0.62, 0.86, 1.0, 1), text: "D: DEMO   H: 2026 HD   S: AUDIO")
+                addCenteredHudText(y: 166, size: 7.8, color: SIMD4<Float>(1, 1, 1, 1), text: "PRESS TO PLAY")
+                addCenteredHudText(y: 180, size: 7.0, color: SIMD4<Float>(0.68, 0.86, 1.0, 1), text: "D: DEMO   H: 2026 HD   S: AUDIO")
             }
             flush2DOverlay(enc: enc)
 
@@ -2035,7 +2035,7 @@ final class MetalRenderer {
                 addHudText(54, y, color: assets.colorRGBA(7), text: String(format: "%6d", e.score))
                 addHudText(130, y, color: SIMD4<Float>(0.92, 0.95, 1.0, 1), text: e.name)
             }
-            addHudText(76, 178, color: SIMD4<Float>(1, 1, 1, 1), text: "<Press SPACE or CLICK>")
+            addCenteredHudText(y: 176, size: 7.0, color: SIMD4<Float>(1, 1, 1, 1), text: "PRESS TO PLAY")
             flush2DOverlay(enc: enc)
         }
 
@@ -3295,7 +3295,7 @@ final class MetalRenderer {
             addHudText(82, by + 48, size: 7.6, color: SIMD4<Float>(0.25, 0.95, 0.45, 1), text: "UNINFECTED: \(game.tallyUninfected)")
             addHudText(82, by + 68, size: 7.6, color: SIMD4<Float>(1.0, 0.90, 0.32, 1), text: "BONUS:      \(game.tallyBonus)")
             if game.tallyRemaining <= 0 {
-                addCenteredHudText(y: by + 94, size: 6.8, color: SIMD4<Float>(0.86, 0.94, 1.0, 1), text: "PRESS SPACE OR CLICK")
+                addCenteredHudText(y: by + 94, size: 6.8, color: SIMD4<Float>(0.86, 0.94, 1.0, 1), text: "PRESS TO PLAY")
             }
         } else if game.mode == .gameOver || (!game.cheatInfiniteLives && game.mode == .dying && game.lives <= 1 && game.modeTimer >= 16) {
             let bx: Float = 88, by: Float = 84, bw: Float = 144, bh: Float = 28
@@ -3306,14 +3306,14 @@ final class MetalRenderer {
             }
             addCenteredHudText(y: by + 8.5, size: 10.6, color: SIMD4<Float>(1, 0.30, 0.25, 1), text: "GAME OVER")
             if game.mode == .gameOver {
-                addCenteredHudText(y: 174, size: 7.2, color: SIMD4<Float>(1, 1, 1, 1), text: "PRESS SPACE OR CLICK")
+                addCenteredHudText(y: 174, size: 7.2, color: SIMD4<Float>(1, 1, 1, 1), text: "PRESS TO PLAY")
             }
         } else if game.demoMode {
             if hdMode {
                 addVirusBevelPanel(x: 84, y: 182, w: 152, h: 15, accent: SIMD4<Float>(1.0, 0.84, 0.22, 0.85))
-                addCenteredHudText(y: 186.2, size: 6.8, color: SIMD4<Float>(1.0, 0.90, 0.30, 1.0), text: "DEMO - CLICK TO PLAY")
+                addCenteredHudText(y: 186.2, size: 6.8, color: SIMD4<Float>(1.0, 0.90, 0.30, 1.0), text: "DEMO - PRESS TO PLAY")
             } else {
-                addCenteredHudText(y: 188, color: assets.colorRGBA(7), text: "DEMO - CLICK TO PLAY")
+                addCenteredHudText(y: 188, color: assets.colorRGBA(7), text: "DEMO - PRESS TO PLAY")
             }
         }
     }
