@@ -383,15 +383,21 @@ func runHeadlessMetalRender(outPath: String, titleOnly: Bool, demo: Bool, frames
     let assets = try VirusAssets()
     let audio = PaulaAudioEngine(assets: assets)
     audio.muted = true
-    let game = VirusGameEngine(assets: assets, audio: audio)
-    if !titleOnly {
-        game.startNewGame(demo: demo)
-        for _ in 0..<frames { game.stepFrame(InputState()) }
-    }
-
     let w = 1280, h = 960
     let renderer = try MetalRenderer(device: device, assets: assets, pixelFormat: .bgra8Unorm)
     renderer.hdMode = hdMode
+
+    let game = VirusGameEngine(assets: assets, audio: audio)
+    if !titleOnly {
+        game.startNewGame(demo: demo)
+        let trailStart = max(0, frames - 24)
+        for f in 0..<frames {
+            game.stepFrame(InputState())
+            if f >= trailStart {
+                renderer.recordTrailTick(game: game)
+            }
+        }
+    }
 
     let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
     msaaDesc.textureType = .type2DMultisample

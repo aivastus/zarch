@@ -56,13 +56,20 @@ struct HdModelVertex {
     float3 pos;
     float3 normal;
     float4 color;     // rgb = base color, a = AO
-    float4 matParams; // x = metallic, y = roughness, z = emissive, w = colorIdx
+    float4 matParams; // x = metallic, y = roughness, z = emissive, w = windSwayWeight (0..1)
 };
 
 struct HdModelInstance {
     float4x4 modelMatrix;
     float4x4 normalMatrix;
     float4 tintAndFlags;
+    float4 windParams; // x = worldPhase, y = windAmplitude
+};
+
+struct RibbonVertexHD {
+    float3 pos;
+    float2 uv;    // x = age (0=head, 1=tail), y = across (-1..+1)
+    float4 color; // rgb = tint, a = HDR radiance gain
 };
 
 struct ParticleVertexHD {
@@ -700,15 +707,23 @@ fragment float4 fragment_terrain_hd(
 }
 
 // ============================================================================
-// 3. 2026 HD Subdivided 3D Models (PBR Metallic, Fresnel Rim, AO, Dynamic Lights)
+// 3. 2026 HD Subdivided 3D Models (PBR Metallic, GPU Wind Sway, AO, Dynamic Lights)
 // ============================================================================
+
+inline float3 applyWindSway(float3 localPos, float swayWeight, float4 windParams, float timeSec) {
+    if (swayWeight <= 0.001 || windParams.y <= 0.001) return localPos;
+    float ph = windParams.x + timeSec * 1.95 + localPos.y * 0.006;
+    float gust = sin(ph) * 0.68 + sin(ph * 2.13 + 1.4) * 0.32;
+    float amp = swayWeight * windParams.y;
+    return localPos + float3(gust * amp, 0.0, cos(ph * 0.85 + 0.7) * amp * 0.55);
+}
 
 struct OutModelHD {
     float4 pos [[position]];
     float3 camPos;
     float3 normal;
     float4 color;     // rgb = albedo, a = AO
-    float4 matParams; // x = metallic, y = roughness, z = emissive
+    float4 matParams; // x = metallic, y = roughness, z = emissive, w = windSwayWeight
 };
 
 vertex OutModelHD vertex_model_hd(
@@ -718,7 +733,8 @@ vertex OutModelHD vertex_model_hd(
     uint vid [[vertex_id]]
 ) {
     HdModelVertex v = verts[vid];
-    float4 camP = inst.modelMatrix * float4(v.pos, 1.0);
+    float3 swayedPos = applyWindSway(v.pos, v.matParams.w, inst.windParams, u.fogParams.w);
+    float4 camP = inst.modelMatrix * float4(swayedPos, 1.0);
     float3 N = normalize((inst.normalMatrix * float4(v.normal, 0.0)).xyz);
 
     OutModelHD out;
@@ -736,7 +752,9 @@ vertex float4 vertex_model_shadow(
     constant HdModelInstance& inst [[buffer(2)]],
     uint vid [[vertex_id]]
 ) {
-    float4 camP = inst.modelMatrix * float4(verts[vid].pos, 1.0);
+    HdModelVertex v = verts[vid];
+    float3 swayedPos = applyWindSway(v.pos, v.matParams.w, inst.windParams, u.fogParams.w);
+    float4 camP = inst.modelMatrix * float4(swayedPos, 1.0);
     return u.lightViewProj * camP;
 }
 
@@ -828,6 +846,41 @@ fragment float4 fragment_particle_hd(OutParticleHD in [[stage_in]]) {
     // Radiate true HDR luminance (2.4..5.2) on hot plasma/fire/tracers; keep smoke <= 1.0
     float hdrGain = mix(mix(2.2, 4.8, core), 1.0, isSmoke);
     return float4(rgb * hdrGain, clamp(glow * in.color.a, 0.0, 1.0));
+}
+
+// ============================================================================
+// 4b. SIGGRAPH #5: HDR Aerodynamic Wingtip & Missile Ribbon Trails
+// ============================================================================
+
+struct OutRibbonHD {
+    float4 pos [[position]];
+    float2 uv;
+    float4 color;
+};
+
+vertex OutRibbonHD vertex_ribbon_hd(
+    const device RibbonVertexHD* verts [[buffer(0)]],
+    constant Uniforms3D& u [[buffer(1)]],
+    uint vid [[vertex_id]]
+) {
+    RibbonVertexHD v = verts[vid];
+    OutRibbonHD out;
+    out.pos = u.viewProj * float4(v.pos, 1.0);
+    out.uv = v.uv;
+    out.color = v.color;
+    return out;
+}
+
+fragment float4 fragment_ribbon_hd(OutRibbonHD in [[stage_in]]) {
+    float ay = in.uv.y * in.uv.y;
+    if (ay >= 1.0) discard_fragment();
+    // Silky Gaussian cross-ribbon profile + tapered lengthwise fade + incandescent white core
+    float across = exp(-ay * 5.0) * (1.0 - ay);
+    float along = pow(clamp(1.0 - in.uv.x, 0.0, 1.0), 1.55);
+    float core = exp(-ay * 16.0) * along;
+    float3 rgb = mix(in.color.rgb, float3(1.0, 0.98, 0.94), core * 0.65) * in.color.a;
+    float alpha = clamp(across * along, 0.0, 1.0);
+    return float4(rgb, alpha);
 }
 
 // ============================================================================
@@ -1151,6 +1204,7 @@ final class MetalRenderer {
     let pipelineModelHD: MTLRenderPipelineState
     let pipelineParticleAddHD: MTLRenderPipelineState
     let pipelineParticleAlphaHD: MTLRenderPipelineState
+    let pipelineRibbonHD: MTLRenderPipelineState
     let pipeline3DOpaqueHDR: MTLRenderPipelineState
     let pipeline3DAlphaHDR: MTLRenderPipelineState
 
@@ -1171,8 +1225,20 @@ final class MetalRenderer {
         let rot: simd_float3x3?
         let pos: SIMD3<Float>
         let castsShadow: Bool
+        let windParams: SIMD4<Float>
     }
     var hdDrawList: [HdDrawItem] = []
+
+    // SIGGRAPH #5: HDR Aerodynamic Ribbon Trail History (world-space ring buffers per entity/wingtip)
+    struct TrailPoint {
+        var wx: Float
+        var wy: Float
+        var wz: Float
+    }
+    var trailHistory: [UInt64: [TrailPoint]] = [:]
+    var lastTrailFrame: UInt16 = 0xFFFF
+    var hasTrailFrame: Bool = false
+    var vertsRibbonsHD: [RibbonVertexHD] = []
 
     let pipelineTitleHD: MTLRenderPipelineState
     let pipeline2DTexLinear: MTLRenderPipelineState
@@ -1263,6 +1329,8 @@ final class MetalRenderer {
         let fMod = lib.makeFunction(name: "fragment_model_hd")!
         let vPart = lib.makeFunction(name: "vertex_particle_hd")!
         let fPart = lib.makeFunction(name: "fragment_particle_hd")!
+        let vRib = lib.makeFunction(name: "vertex_ribbon_hd")!
+        let fRib = lib.makeFunction(name: "fragment_ribbon_hd")!
         let vPost = lib.makeFunction(name: "vertex_post_fs")!
         let fPre = lib.makeFunction(name: "fragment_bloom_prefilter")!
         let fDown = lib.makeFunction(name: "fragment_bloom_down")!
@@ -1304,6 +1372,7 @@ final class MetalRenderer {
         pipelineModelHD = try makePipe(vMod, fMod, format: .rgba16Float, blend: false)
         pipelineParticleAddHD = try makePipe(vPart, fPart, format: .rgba16Float, blend: true, additive: true)
         pipelineParticleAlphaHD = try makePipe(vPart, fPart, format: .rgba16Float, blend: true, additive: false)
+        pipelineRibbonHD = try makePipe(vRib, fRib, format: .rgba16Float, blend: true, additive: true)
         pipeline3DOpaqueHDR = try makePipe(v3, f3, format: .rgba16Float, blend: false)
         pipeline3DAlphaHDR = try makePipe(v3, f3, format: .rgba16Float, blend: true)
 
@@ -1431,6 +1500,7 @@ final class MetalRenderer {
         vertsShadow.reserveCapacity(16384)
         vertsParticlesAdd.reserveCapacity(4096)
         vertsParticlesAlpha.reserveCapacity(4096)
+        vertsRibbonsHD.reserveCapacity(4096)
         verts2DSolid.reserveCapacity(4096)
         verts2DFont.reserveCapacity(8192)
         verts2DRetinaFont.reserveCapacity(8192)
@@ -1657,6 +1727,7 @@ final class MetalRenderer {
         vertsShadow.removeAll(keepingCapacity: true)
         vertsParticlesAdd.removeAll(keepingCapacity: true)
         vertsParticlesAlpha.removeAll(keepingCapacity: true)
+        vertsRibbonsHD.removeAll(keepingCapacity: true)
         verts2DSolid.removeAll(keepingCapacity: true)
         verts2DFont.removeAll(keepingCapacity: true)
         verts2DRetinaFont.removeAll(keepingCapacity: true)
@@ -1763,6 +1834,7 @@ final class MetalRenderer {
                         drawTerrainHD(enc: hdrEnc, uniforms: &uniforms)
                         renderCollectedEntitiesHD(enc: hdrEnc, uniforms: &uniforms, game: game, camXf: camXf, camYf: camYf, camZf: camZf)
                         flushShadowsAndBeams(enc: hdrEnc, uniforms: &uniforms, hdr: true)
+                        flushRibbonsHD(enc: hdrEnc, uniforms: &uniforms)
                         flushParticlesHD(enc: hdrEnc, uniforms: &uniforms)
                     }
                     hdrEnc.endEncoding()
@@ -1883,7 +1955,7 @@ final class MetalRenderer {
             } else {
                 modelMat.columns.3 = SIMD4<Float>(item.pos, 1)
             }
-            var inst = HdModelInstance(modelMatrix: modelMat, normalMatrix: matrix_identity_float4x4, tintAndFlags: SIMD4<Float>(1, 1, 1, 1))
+            var inst = HdModelInstance(modelMatrix: modelMat, normalMatrix: matrix_identity_float4x4, tintAndFlags: SIMD4<Float>(1, 1, 1, 1), windParams: item.windParams)
             enc.setVertexBuffer(vbuf, offset: 0, index: 0)
             enc.setVertexBytes(&inst, length: MemoryLayout<HdModelInstance>.stride, index: 2)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.vertices.count)
@@ -1910,6 +1982,7 @@ final class MetalRenderer {
         modelIdx: Int,
         rot: simd_float3x3?,
         pos: SIMD3<Float>,
+        windParams: SIMD4<Float> = .zero,
         terrain: VirusTerrain? = nil,
         camX: Float = 0, camY: Float = 0, camZ: Float = 0
     ) {
@@ -1939,7 +2012,8 @@ final class MetalRenderer {
         var inst = HdModelInstance(
             modelMatrix: modelMat,
             normalMatrix: normMat,
-            tintAndFlags: SIMD4<Float>(1, 1, 1, 0)
+            tintAndFlags: SIMD4<Float>(1, 1, 1, 0),
+            windParams: windParams
         )
 
         enc.setRenderPipelineState(pipelineModelHD)
@@ -2009,18 +2083,27 @@ final class MetalRenderer {
                 let s = terrain.sampleCached(UInt16(tx << 8), UInt16(tz << 8))
                 let basePos = SIMD3<Float>(rx, Float(s.height) - camYf, rz)
                 if obj == 0x0B {
-                    hdDrawList.append(HdDrawItem(modelIdx: ModelId.radarBase.rawValue, rot: nil, pos: basePos, castsShadow: true))
-                    hdDrawList.append(HdDrawItem(modelIdx: ModelId.radarDish.rawValue, rot: radarSpin, pos: basePos + SIMD3<Float>(0, -336, 0), castsShadow: true))
+                    hdDrawList.append(HdDrawItem(modelIdx: ModelId.radarBase.rawValue, rot: nil, pos: basePos, castsShadow: true, windParams: .zero))
+                    hdDrawList.append(HdDrawItem(modelIdx: ModelId.radarDish.rawValue, rot: radarSpin, pos: basePos + SIMD3<Float>(0, -336, 0), castsShadow: true, windParams: .zero))
                 } else if obj == 0x0C {
-                    hdDrawList.append(HdDrawItem(modelIdx: ModelId.waterBeast.rawValue, rot: radarSpin, pos: basePos, castsShadow: true))
+                    hdDrawList.append(HdDrawItem(modelIdx: ModelId.waterBeast.rawValue, rot: radarSpin, pos: basePos, castsShadow: true, windParams: .zero))
                 } else {
                     let mIdx = assets.sceneryTable[Int(tb & 0x3F)]
                     if mIdx != 0xFF {
-                        hdDrawList.append(HdDrawItem(modelIdx: Int(mIdx), rot: nil, pos: basePos, castsShadow: true))
+                        let mi = Int(mIdx)
+                        // Foliage trees, palms, and coastal ferns sway gently in the coastal twilight breeze
+                        let windAmp: Float = (mi == 22 || mi == 25 || mi == 38 || mi == 42) ? 24.0
+                            : (mi == 23 || mi == 24 || mi == 26 || mi == 39 || mi == 40 || mi == 41) ? 18.0
+                            : 0.0
+                        let wp = windAmp > 0 ? SIMD4<Float>(Float(tx) * 1.37 + Float(tz) * 2.11, windAmp, 0, 0) : .zero
+                        hdDrawList.append(HdDrawItem(modelIdx: mi, rot: nil, pos: basePos, castsShadow: true, windParams: wp))
                     }
                 }
             }
         }
+
+        // SIGGRAPH #5: Update per-tick world-space aerodynamic trail histories (Lander, Missiles, Fighters, Bombers)
+        updateAndEmitRibbonsHD(game: game, alpha: a, camXf: camXf, camYf: camYf, camZf: camZf)
 
         // Player Lander
         if !game.landerDead {
@@ -2031,7 +2114,7 @@ final class MetalRenderer {
             let pRad = lerpAngleRad(game.prevLanderPitch, game.landerPitch, a)
             let yRad = lerpAngleRad(game.prevLanderYaw, game.landerYaw, a)
             let rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad)
-            hdDrawList.append(HdDrawItem(modelIdx: ModelId.lander.rawValue, rot: rot, pos: relL, castsShadow: true))
+            hdDrawList.append(HdDrawItem(modelIdx: ModelId.lander.rawValue, rot: rot, pos: relL, castsShadow: true, windParams: .zero))
 
             if game.landerThrusting {
                 let nozzlePos = relL + rot * SIMD3<Float>(0, 34, 0)
@@ -2047,7 +2130,7 @@ final class MetalRenderer {
             let ez = lerpWrap16(e.prevZ, e.z, a)
             let rel = worldToCam(wx: ex, wy: ey, wz: ez, camX: camXf, camY: camYf, camZ: camZf)
             if rel.z > 180.0 && rel.z < 9200.0 && abs(rel.x) < 9200.0 {
-                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: e.modelMat.toFloat3x3(), pos: rel, castsShadow: true))
+                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: e.modelMat.toFloat3x3(), pos: rel, castsShadow: true, windParams: .zero))
             }
         }
 
@@ -2066,15 +2149,15 @@ final class MetalRenderer {
 
             switch p.kind {
             case .virusBomb:
-                hdDrawList.append(HdDrawItem(modelIdx: ModelId.virusBomb.rawValue, rot: wobbleRot, pos: rel, castsShadow: true))
+                hdDrawList.append(HdDrawItem(modelIdx: ModelId.virusBomb.rawValue, rot: wobbleRot, pos: rel, castsShadow: true, windParams: .zero))
             case .debris3D:
-                hdDrawList.append(HdDrawItem(modelIdx: ModelId.debris.rawValue, rot: tumbleRot, pos: rel, castsShadow: true))
+                hdDrawList.append(HdDrawItem(modelIdx: ModelId.debris.rawValue, rot: tumbleRot, pos: rel, castsShadow: true, windParams: .zero))
             case .fishR:
                 let mid: ModelId = (game.frame & 1) != 0 ? .fishR0 : .fishR1
-                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, castsShadow: false))
+                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, castsShadow: false, windParams: .zero))
             case .fishL:
                 let mid: ModelId = (game.frame & 1) != 0 ? .fishL0 : .fishL1
-                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, castsShadow: false))
+                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, castsShadow: false, windParams: .zero))
             case .smoke:
                 let sz: Float = 28.0 + Float(16 - min(16, p.life)) * 2.2
                 emitGlowQuad(center: rel, halfSize: sz, color: SIMD4<Float>(0.18, 0.20, 0.24, 0.42), sharpness: 2.4, isSmoke: true, into: &vertsParticlesAlpha)
@@ -2122,7 +2205,219 @@ final class MetalRenderer {
         let terrain = game.terrain
         for item in hdDrawList {
             drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: item.modelIdx, rot: item.rot, pos: item.pos,
-                        terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                        windParams: item.windParams, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+        }
+    }
+
+    // MARK: - SIGGRAPH #5: HDR Aerodynamic Ribbon Trails
+
+    private func wrapDelta16(_ a: Float, _ b: Float) -> Float {
+        var d = (a - b).truncatingRemainder(dividingBy: 65536.0)
+        if d > 32768.0 { d -= 65536.0 }
+        if d < -32768.0 { d += 65536.0 }
+        return d
+    }
+
+    private func appendTrailSample(key: UInt64, pt: TrailPoint, maxSamples: Int) {
+        var arr = trailHistory[key] ?? []
+        if let prev = arr.first {
+            // Reset trail cleanly if entity teleported / respawned across the map
+            let dx = wrapDelta16(pt.wx, prev.wx)
+            let dy = wrapDelta16(pt.wy, prev.wy)
+            let dz = wrapDelta16(pt.wz, prev.wz)
+            if dx * dx + dy * dy + dz * dz > 1600.0 * 1600.0 {
+                arr.removeAll(keepingCapacity: true)
+            }
+        }
+        arr.insert(pt, at: 0)
+        if arr.count > maxSamples {
+            arr.removeLast(arr.count - maxSamples)
+        }
+        trailHistory[key] = arr
+    }
+
+    private func emitRibbonStrip(
+        headCamPos: SIMD3<Float>,
+        history: [TrailPoint],
+        camXf: Float, camYf: Float, camZf: Float,
+        headWidth: Float,
+        color: SIMD3<Float>,
+        hdrGain: Float
+    ) {
+        guard !history.isEmpty, hdrGain > 0.05 else { return }
+        var pts: [SIMD3<Float>] = []
+        pts.reserveCapacity(history.count + 1)
+        pts.append(headCamPos)
+        for s in history {
+            let p = worldToCam(wx: s.wx, wy: s.wy, wz: s.wz, camX: camXf, camY: camYf, camZ: camZf)
+            if let prev = pts.last, simd_length_squared(p - prev) > 1800.0 * 1800.0 {
+                break
+            }
+            // Skip near-duplicate points right at head so tangent never degenerates
+            if let prev = pts.last, simd_length_squared(p - prev) < 36.0 {
+                continue
+            }
+            pts.append(p)
+        }
+        guard pts.count >= 2 else { return }
+
+        // One pass of Chaikin corner-cutting smooths tight 25 Hz banking arcs into silky splines
+        if pts.count >= 3 {
+            var smooth: [SIMD3<Float>] = []
+            smooth.reserveCapacity(pts.count * 2)
+            smooth.append(pts[0])
+            for i in 0..<(pts.count - 1) {
+                let a = pts[i], b = pts[i + 1]
+                smooth.append(a * 0.75 + b * 0.25)
+                smooth.append(a * 0.25 + b * 0.75)
+            }
+            smooth.append(pts[pts.count - 1])
+            pts = smooth
+        }
+
+        let col4 = SIMD4<Float>(color.x, color.y, color.z, hdrGain)
+        let nSeg = pts.count - 1
+        var prevL = SIMD3<Float>.zero
+        var prevR = SIMD3<Float>.zero
+        var prevU: Float = 0.0
+
+        for i in 0..<pts.count {
+            let p = pts[i]
+            let u = Float(i) / Float(nSeg)
+            let tangent: SIMD3<Float>
+            if i == 0 {
+                tangent = pts[1] - pts[0]
+            } else if i == pts.count - 1 {
+                tangent = pts[i] - pts[i - 1]
+            } else {
+                tangent = pts[i + 1] - pts[i - 1]
+            }
+            let viewDir = -p
+            var side = simd_cross(tangent, viewDir)
+            let sl = simd_length(side)
+            if sl > 0.001 {
+                side /= sl
+            } else {
+                side = SIMD3<Float>(1, 0, 0)
+            }
+            let hw = headWidth * (1.0 - 0.85 * u)
+            let curL = p - side * hw
+            let curR = p + side * hw
+
+            if i > 0 && p.z > 120.0 && pts[i - 1].z > 120.0 {
+                vertsRibbonsHD.append(RibbonVertexHD(pos: prevL, uv: SIMD2<Float>(prevU, -1.0), color: col4))
+                vertsRibbonsHD.append(RibbonVertexHD(pos: prevR, uv: SIMD2<Float>(prevU,  1.0), color: col4))
+                vertsRibbonsHD.append(RibbonVertexHD(pos: curR,  uv: SIMD2<Float>(u,      1.0), color: col4))
+                vertsRibbonsHD.append(RibbonVertexHD(pos: prevL, uv: SIMD2<Float>(prevU, -1.0), color: col4))
+                vertsRibbonsHD.append(RibbonVertexHD(pos: curR,  uv: SIMD2<Float>(u,      1.0), color: col4))
+                vertsRibbonsHD.append(RibbonVertexHD(pos: curL,  uv: SIMD2<Float>(u,     -1.0), color: col4))
+            }
+            prevL = curL; prevR = curR; prevU = u
+        }
+    }
+
+    func recordTrailTick(game: VirusGameEngine) {
+        if game.mode != .playing && game.mode != .dying {
+            trailHistory.removeAll(keepingCapacity: true)
+            hasTrailFrame = false
+            return
+        }
+
+        let tickAdvanced = !hasTrailFrame || (game.frame != lastTrailFrame)
+        guard tickAdvanced else { return }
+        lastTrailFrame = game.frame
+        hasTrailFrame = true
+
+        var liveKeys = Set<UInt64>()
+
+        // Homing Missiles, Fighters & Bombers (Lander uses its bottom thruster flame instead of side contrails)
+        for e in game.enemies where e.active && e.modelId != nil {
+            let rot = e.modelMat.toFloat3x3()
+            let bw = SIMD3<Float>(Float(e.x), Float(e.y), Float(e.z))
+            let k0 = (UInt64(e.id) << 2) | 0
+            let k1 = (UInt64(e.id) << 2) | 1
+            switch e.kind {
+            case .missile:
+                let tail = rot * SIMD3<Float>(-104, 0, 0)
+                appendTrailSample(key: k0, pt: TrailPoint(wx: bw.x + tail.x, wy: bw.y + tail.y, wz: bw.z + tail.z), maxSamples: 18)
+                liveKeys.insert(k0)
+            case .fighter:
+                let wL = rot * SIMD3<Float>(-160, 0, -160)
+                let wR = rot * SIMD3<Float>(-160, 0,  160)
+                appendTrailSample(key: k0, pt: TrailPoint(wx: bw.x + wL.x, wy: bw.y + wL.y, wz: bw.z + wL.z), maxSamples: 16)
+                appendTrailSample(key: k1, pt: TrailPoint(wx: bw.x + wR.x, wy: bw.y + wR.y, wz: bw.z + wR.z), maxSamples: 16)
+                liveKeys.insert(k0); liveKeys.insert(k1)
+            case .bomber:
+                let wL = rot * SIMD3<Float>(0, 0, -336)
+                let wR = rot * SIMD3<Float>(0, 0,  336)
+                appendTrailSample(key: k0, pt: TrailPoint(wx: bw.x + wL.x, wy: bw.y + wL.y, wz: bw.z + wL.z), maxSamples: 14)
+                appendTrailSample(key: k1, pt: TrailPoint(wx: bw.x + wR.x, wy: bw.y + wR.y, wz: bw.z + wR.z), maxSamples: 14)
+                liveKeys.insert(k0); liveKeys.insert(k1)
+            default:
+                break
+            }
+        }
+
+        // Prune destroyed/landed trails
+        for key in trailHistory.keys where !liveKeys.contains(key) {
+            trailHistory.removeValue(forKey: key)
+        }
+    }
+
+    private func updateAndEmitRibbonsHD(
+        game: VirusGameEngine,
+        alpha a: Float,
+        camXf: Float, camYf: Float, camZf: Float
+    ) {
+        recordTrailTick(game: game)
+        guard game.mode == .playing || game.mode == .dying else { return }
+
+        // Emit 120 Hz head-pinned ribbons for Homing Missiles, Fighters & Bombers
+        for e in game.enemies where e.active && e.modelId != nil {
+            let ex = lerpWrap16(e.prevX, e.x, a)
+            let ey = lerpWrap16(e.prevY, e.y, a)
+            let ez = lerpWrap16(e.prevZ, e.z, a)
+            let rel = worldToCam(wx: ex, wy: ey, wz: ez, camX: camXf, camY: camYf, camZ: camZf)
+            guard rel.z > 160.0 && rel.z < 9200.0 && abs(rel.x) < 9200.0 else { continue }
+            let rot = e.modelMat.toFloat3x3()
+            let k0 = (UInt64(e.id) << 2) | 0
+            let k1 = (UInt64(e.id) << 2) | 1
+
+            switch e.kind {
+            case .missile:
+                if let h0 = trailHistory[k0] {
+                    emitRibbonStrip(headCamPos: rel + rot * SIMD3<Float>(-104, 0, 0), history: h0, camXf: camXf, camYf: camYf, camZf: camZf, headWidth: 32.0, color: SIMD3<Float>(1.0, 0.56, 0.16), hdrGain: 3.4)
+                }
+            case .fighter:
+                if let h0 = trailHistory[k0] {
+                    emitRibbonStrip(headCamPos: rel + rot * SIMD3<Float>(-160, 0, -160), history: h0, camXf: camXf, camYf: camYf, camZf: camZf, headWidth: 18.0, color: SIMD3<Float>(1.0, 0.18, 0.44), hdrGain: 2.3)
+                }
+                if let h1 = trailHistory[k1] {
+                    emitRibbonStrip(headCamPos: rel + rot * SIMD3<Float>(-160, 0,  160), history: h1, camXf: camXf, camYf: camYf, camZf: camZf, headWidth: 18.0, color: SIMD3<Float>(1.0, 0.18, 0.44), hdrGain: 2.3)
+                }
+            case .bomber:
+                if let h0 = trailHistory[k0] {
+                    emitRibbonStrip(headCamPos: rel + rot * SIMD3<Float>(0, 0, -336), history: h0, camXf: camXf, camYf: camYf, camZf: camZf, headWidth: 20.0, color: SIMD3<Float>(0.62, 0.36, 1.0), hdrGain: 1.9)
+                }
+                if let h1 = trailHistory[k1] {
+                    emitRibbonStrip(headCamPos: rel + rot * SIMD3<Float>(0, 0,  336), history: h1, camXf: camXf, camYf: camYf, camZf: camZf, headWidth: 20.0, color: SIMD3<Float>(0.62, 0.36, 1.0), hdrGain: 1.9)
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func flushRibbonsHD(enc: MTLRenderCommandEncoder, uniforms: inout Uniforms3D) {
+        guard !vertsRibbonsHD.isEmpty else { return }
+        enc.setRenderPipelineState(pipelineRibbonHD)
+        enc.setDepthStencilState(depthStateParticle)
+        enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+        vertsRibbonsHD.withUnsafeBytes { raw in
+            if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
+                enc.setVertexBuffer(buf, offset: 0, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertsRibbonsHD.count)
+            }
         }
     }
 
