@@ -44,8 +44,12 @@ def strip_esm(src: str) -> str:
 
 
 def generate_icons(root: Path, out_dir: Path):
-    src_pad = root / 'work' / 'hd_pad.png'
-    src_og = root / 'work' / 'hd_demo300.png'
+    src_pad = root / 'work' / 'virus_style_pad.png'
+    if not src_pad.exists():
+        src_pad = root / 'work' / 'hd_pad.png'
+    src_og = root / 'work' / 'virus_style_demo300.png'
+    if not src_og.exists():
+        src_og = root / 'work' / 'hd_demo300.png'
     try:
         from PIL import Image
         if src_pad.exists():

@@ -178,6 +178,12 @@ async function boot() {
       } else if (e.code === 'KeyH') {
         renderer.hdMode = !renderer.hdMode;
         syncButtons();
+      } else if (e.code === 'KeyB') {
+        renderer.hdrBloom = !renderer.hdrBloom;
+      } else if (e.code === 'KeyG') {
+        renderer.softShadows = !renderer.softShadows;
+      } else if (e.code === 'KeyC') {
+        game.cheatInfiniteLives = !game.cheatInfiniteLives;
       } else if (e.code === 'KeyV') {
         renderer.extendedHorizon = !renderer.extendedHorizon;
       } else if (e.code === 'KeyL') {
@@ -228,11 +234,69 @@ async function boot() {
       helpModal.hidden = true;
     });
 
+    // HTML5 Gamepad API (PS5 DualSense / Xbox controller with calibrated flight & low-pass smoothing)
+    let gpSmoothX = 0, gpSmoothY = 0;
+    let gpPrevPause = false, gpPrevCheat = false, gpPrevStart = false;
+
+    function pollGamepad() {
+      const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      let gp = null;
+      for (const p of pads) { if (p && p.connected) { gp = p; break; } }
+      if (!gp) {
+        gpSmoothX = 0; gpSmoothY = 0;
+        gpPrevPause = false; gpPrevCheat = false; gpPrevStart = false;
+        return { active: false };
+      }
+
+      const rawX = gp.axes[0] || 0;
+      const rawY = -(gp.axes[1] || 0); // +up matches macOS GamepadInput
+      const mag = Math.hypot(rawX, rawY);
+      const dz = 0.13;
+      let tx = 0, ty = 0;
+      if (mag > dz) {
+        const s = Math.min(1.0, (mag - dz) / (1.0 - dz)) / mag;
+        tx = rawX * s;
+        ty = rawY * s;
+      }
+      gpSmoothX += (tx - gpSmoothX) * 0.55;
+      gpSmoothY += (ty - gpSmoothY) * 0.55;
+
+      const btn = (i) => !!(gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > 0.20));
+      const thrust = btn(7) || btn(0); // R2 or Cross/A
+      const fire = btn(6) || btn(2);   // L2 or Square/X
+      const missile = btn(5) || btn(1); // R1 or Circle/B
+      const pauseNow = btn(9);         // Options/Start
+      const cheatNow = btn(15);        // D-pad Right
+      const startNow = btn(0) || btn(9);
+
+      if (pauseNow && !gpPrevPause && game.mode === GameMode.playing) {
+        game.paused = !game.paused;
+        if (game.paused) audio.stopAll();
+      }
+      if (cheatNow && !gpPrevCheat) {
+        game.cheatInfiniteLives = !game.cheatInfiniteLives;
+      }
+      const spacePulse = startNow && !gpPrevStart && game.mode !== GameMode.playing;
+      gpPrevPause = pauseNow;
+      gpPrevCheat = cheatNow;
+      gpPrevStart = startNow;
+
+      return {
+        active: true,
+        stickX: gpSmoothX,
+        stickY: gpSmoothY,
+        thrust, fire, missile,
+        space: spacePulse,
+      };
+    }
+
     function consumeInput() {
       const dx = Math.trunc(mouseAccX);
       const dy = Math.trunc(mouseAccY);
       mouseAccX -= dx;
       mouseAccY -= dy;
+      const gp = pollGamepad();
+      if (gp.active && (gp.thrust || gp.fire || gp.missile || gp.space)) unlockAudio();
       const inp = {
         mouseDx: dx,
         mouseDy: dy,
@@ -242,12 +306,15 @@ async function boot() {
         keyPitchDn: held.has('KeyZ') || held.has('ArrowDown'),
         keyYawL: held.has('Comma') || held.has('ArrowLeft'),
         keyYawR: held.has('Period') || held.has('ArrowRight'),
-        keyThrust: held.has('Slash') || held.has('ShiftLeft') || held.has('ShiftRight'),
-        keyFire: held.has('ControlLeft') || held.has('ControlRight') || held.has('KeyX'),
-        keyMissile: held.has('KeyM') || held.has('Enter') || midBtn,
-        keySpace: held.has('Space'),
+        keyThrust: held.has('Slash') || held.has('ShiftLeft') || held.has('ShiftRight') || !!gp.thrust,
+        keyFire: held.has('ControlLeft') || held.has('ControlRight') || held.has('KeyX') || !!gp.fire,
+        keyMissile: held.has('KeyM') || held.has('Enter') || midBtn || !!gp.missile,
+        keySpace: held.has('Space') || !!gp.space,
         keyDemo: demoEdge,
         keyKeyboardMode: kbdEdge,
+        gamepadActive: gp.active && (Math.hypot(gp.stickX, gp.stickY) > 0.02 || gp.thrust || gp.fire || gp.missile),
+        gamepadStickX: gp.stickX || 0,
+        gamepadStickY: gp.stickY || 0,
       };
       demoEdge = false;
       kbdEdge = false;

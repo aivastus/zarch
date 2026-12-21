@@ -59,6 +59,7 @@ export class VirusGameEngine {
     this.mouseY = 128;
     this.keyboardMode = false;
     this.demoMode = false;
+    this.cheatInfiniteLives = false;
     this.paused = false;
     this.missileHeld = false;
     this.fuelWarnCritical = false;
@@ -392,8 +393,8 @@ export class VirusGameEngine {
     this.updateEnemies();
 
     if (this.modeTimer >= 50 || (this.modeTimer >= 12 && inp.keySpace)) {
-      if (this.lives > 0) this.lives--;
-      if (this.lives === 0) {
+      if (!this.cheatInfiniteLives && this.lives > 0) this.lives--;
+      if (!this.cheatInfiniteLives && this.lives === 0) {
         this.audio.stopAll();
         this.freezeInterpolationSnapshot();
         this.mode = GameMode.gameOver;
@@ -484,6 +485,21 @@ export class VirusGameEngine {
       const d = this.computeDemoInput();
       targetPitch = d.pitch; targetYaw = d.yaw;
       thrust = d.thrust; fire = d.fire;
+    } else if (inp.gamepadActive) {
+      // Calibrated dual-stick / DualSense flight: max 50 deg tilt (0x238E), smooth precision curve, yaw hold on release
+      const sx = inp.gamepadStickX || 0;
+      const sy = inp.gamepadStickY || 0;
+      const mag = Math.min(1.0, Math.hypot(sx, sy));
+      const curved = Math.pow(mag, 1.75);
+      targetPitch = Math.round(curved * 0x238E);
+      if (mag > 0.08) {
+        const ang = Math.atan2(sx, sy);
+        targetYaw = toU16(Math.round(ang * (65536.0 / (Math.PI * 2.0))));
+      } else {
+        targetYaw = this.landerYaw;
+      }
+      thrust = inp.keyThrust || inp.lmb;
+      fire = inp.keyFire || inp.rmb;
     } else if (this.keyboardMode) {
       if (inp.keyPitchUp) this.kbdPitch = Math.min(toU16(this.kbdPitch + 0x0600), 0x7FFF);
       if (inp.keyPitchDn) this.kbdPitch = this.kbdPitch > 0x0600 ? this.kbdPitch - 0x0600 : 0;
@@ -575,8 +591,8 @@ export class VirusGameEngine {
     }
 
     if (inp.keyMissile && !this.demoMode) {
-      if (!this.missileHeld && this.missiles > 0) {
-        this.missiles--;
+      if (!this.missileHeld && (this.missiles > 0 || this.cheatInfiniteLives)) {
+        if (!this.cheatInfiniteLives) this.missiles--;
         this.launchHomingMissile();
         this.missileHeld = true;
       }
@@ -653,8 +669,8 @@ export class VirusGameEngine {
           for (let k = 0; k < 3; k++) this.spawnJitteredParticle('splash', wx, 0x0558, wz, 0, -5, 0, 11, 40, 0);
         } else {
           const kind = (r & 4) !== 0 ? 'fishR' : 'fishL';
-          const fvx = kind === 'fishR' ? 0x3C : -0x3C;
-          this.spawnJitteredParticle(kind, wx, 0x0558, wz, fvx, -0x14, 0, 11, 100, 2);
+          const fvx = kind === 'fishR' ? 0x2A : -0x2A;
+          this.spawnJitteredParticle(kind, wx, 0x055A, wz, fvx, -0x0F, 0, 13, 24, 3);
         }
       }
     }
@@ -1039,13 +1055,11 @@ export class VirusGameEngine {
         case 'fishL': {
           p.vy = toI16(p.vy + this.gravity);
           const s = this.terrain.sampleCached(px & 0xFFFF, pz & 0xFFFF);
-          if (py > s.height) {
+          if (py >= SEA_LEVEL || py > s.height) {
             if (s.color === 8) {
-              for (let k = 0; k < 8; k++) this.spawnJitteredParticle('splash', px, 0x0558, pz, 0, -5, 0, 11, 40, 0);
-              alive = false;
-            } else {
-              p.y = s.height; p.vx = 0; p.vy = 0; p.vz = 0;
+              for (let k = 0; k < 6; k++) this.spawnJitteredParticle('splash', px, 0x0558, pz, 0, -5, 0, 11, 28, 0);
             }
+            alive = false;
           }
           break;
         }

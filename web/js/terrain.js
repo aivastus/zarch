@@ -70,6 +70,35 @@ export class VirusTerrain {
     return { height: h, color: 7 };
   }
 
+  sampleBathymetry(wx, wz) {
+    wx &= 0xFFFF;
+    wz &= 0xFFFF;
+    const lim = this.padLimit;
+    if (wx < lim && wz < lim) return LAUNCHPAD_Y;
+    const a = this.assets;
+    const x = wx, z = wz;
+    const x2 = (x << 1) & 0xFFFF, z2 = (z << 1) & 0xFFFF;
+    const x4 = (x2 << 1) & 0xFFFF, z4 = (z2 << 1) & 0xFFFF;
+    const x11 = ((x4 << 1) + x + x2) & 0xFFFF;
+
+    let sum = 0;
+    sum += sin16(x - z2, a);
+    sum += sin16(x2 + z + x, a);
+    sum += sin16(z2 - x2 + z, a);
+    sum += sin16(x4 - z4 - z, a) >> 1;
+    sum += sin16(z2 - x4 - x, a) >> 1;
+    sum += sin16(x4 + x2 + z4 + z, a) >> 1;
+    sum += sin16(x11 - z4 - z2 - z, a) >> 2;
+    sum += sin16((z4 << 1) + x11 + z2 + z, a) >> 2;
+
+    const sum16 = toI16(sum);
+    if (this.worldId === 0) return toI16(-(sum16 >> 7) + 0x0520);
+    if (this.worldId === 1) return toI16((sum16 >> 6) + 0x0700);
+    let v = toI16(-(sum16 >> 6));
+    if (v >= 0) v = toI16(-v);
+    return toI16(v + 0x0600);
+  }
+
   sampleCached(wx, wz) {
     wx &= 0xFFFF;
     wz &= 0xFFFF;
