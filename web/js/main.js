@@ -265,9 +265,10 @@ async function boot() {
       lmb = false; rmb = false; midBtn = false;
     });
 
-    // HTML5 Gamepad API (PS5 DualSense / Xbox controller with calibrated flight & low-pass smoothing)
+    // HTML5 Gamepad API (PS5 DualSense / Xbox controller — supports both W3C 'standard'
+    // mapping in Safari/Chrome AND macOS Firefox raw HID DualSense mapping!)
     let gpSmoothX = 0, gpSmoothY = 0;
-    let gpPrevPause = false, gpPrevCheat = false, gpPrevStart = false;
+    let gpPrevPause = false, gpPrevCheat = false, gpPrevBtnMask = 0;
     let gpModeActive = false;
 
     function pollGamepad() {
@@ -276,17 +277,21 @@ async function boot() {
       for (const p of pads) { if (p && p.connected) { gp = p; break; } }
       if (!gp) {
         gpSmoothX = 0; gpSmoothY = 0;
-        gpPrevPause = false; gpPrevCheat = false; gpPrevStart = false;
+        gpPrevPause = false; gpPrevCheat = false; gpPrevBtnMask = 0;
         return { active: false };
       }
 
-      // Use whichever stick has larger deflection (left or right stick)
+      const isStandard = gp.mapping === 'standard';
       const lx = gp.axes[0] || 0, ly = -(gp.axes[1] || 0);
-      const rx = gp.axes[2] || 0, ry = -(gp.axes[3] || 0);
-      const lMag = Math.hypot(lx, ly), rMag = Math.hypot(rx, ry);
-      const rawX = lMag >= rMag ? lx : rx;
-      const rawY = lMag >= rMag ? ly : ry;
-      const mag = Math.max(lMag, rMag);
+      const lMag = Math.hypot(lx, ly);
+      // Only read Right Stick on standard mapping (on Firefox raw HID, axes[3]/axes[4] are analog triggers resting at -1.0!)
+      let rawX = lx, rawY = ly, mag = lMag;
+      if (isStandard && gp.axes.length >= 4) {
+        const rx = gp.axes[2] || 0, ry = -(gp.axes[3] || 0);
+        const rMag = Math.hypot(rx, ry);
+        if (rMag > lMag) { rawX = rx; rawY = ry; mag = rMag; }
+      }
+
       const dz = 0.13;
       let tx = 0, ty = 0;
       if (mag > dz) {
@@ -298,19 +303,33 @@ async function boot() {
       gpSmoothY += (ty - gpSmoothY) * 0.55;
 
       const btn = (i) => !!(gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > 0.18));
-      // PS5 DualSense / standard gamepad mapping:
-      //   R1 (5) / L1 (4) / Cross (0): Fly / Thruster
-      //   R2 (7) / Square (2): Fire (Autocannon)
-      //   L2 (6) / Circle (1) / Triangle (3): Homing Missile
-      const thrust = btn(5) || btn(4) || btn(0);
-      const fire = btn(7) || btn(2);
-      const missile = btn(6) || btn(1) || btn(3);
+      const bL1 = btn(4);
+      const bR1 = btn(5);
+      const bL2 = btn(6);
+      const bR2 = btn(7);
+      // Face button indices differ between W3C 'standard' (Cross=0, Circle=1, Square=2, Tri=3)
+      // and macOS Firefox raw HID DualSense (Square=0, Cross=1, Circle=2, Tri=3)
+      const bCross = isStandard ? btn(0) : btn(1);
+      const bCircle = isStandard ? btn(1) : btn(2);
+      const bSquare = isStandard ? btn(2) : btn(0);
+      const bTriangle = btn(3);
+
+      // Requested ergonomic DualSense layout:
+      //   R1 / L1 (or Cross): Fly / Thruster
+      //   R2 (or Square): Fire (Autocannon)
+      //   L2 (or Circle / Triangle): Homing Missile
+      const thrust = bR1 || bL1 || bCross;
+      const fire = bR2 || bSquare;
+      const missile = bL2 || bCircle || bTriangle;
       const pauseNow = btn(9);         // Options/Start
       const cheatNow = btn(15);        // D-pad Right
-      let anyBtnNow = false;
-      for (let i = 0; i < gp.buttons.length; i++) {
-        if (btn(i)) { anyBtnNow = true; break; }
+
+      let btnMask = 0;
+      const maxBtns = Math.min(gp.buttons.length, 24);
+      for (let i = 0; i < maxBtns; i++) {
+        if (btn(i)) btnMask |= (1 << i);
       }
+      const newlyPressed = (btnMask & ~gpPrevBtnMask) !== 0;
 
       if (pauseNow && !gpPrevPause && game.mode === GameMode.playing) {
         game.paused = !game.paused;
@@ -319,12 +338,12 @@ async function boot() {
       if (cheatNow && !gpPrevCheat) {
         game.cheatInfiniteLives = !game.cheatInfiniteLives;
       }
-      const spacePulse = anyBtnNow && !gpPrevStart && (game.mode !== GameMode.playing || game.demoMode);
+      const spacePulse = newlyPressed && (game.mode !== GameMode.playing || game.demoMode);
       gpPrevPause = pauseNow;
       gpPrevCheat = cheatNow;
-      gpPrevStart = anyBtnNow;
+      gpPrevBtnMask = btnMask;
 
-      if (mag > dz || anyBtnNow) {
+      if (mag > dz || btnMask !== 0) {
         gpModeActive = true;
         touchModeActive = false;
       }

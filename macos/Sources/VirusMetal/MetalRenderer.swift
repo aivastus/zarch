@@ -3243,19 +3243,22 @@ final class MetalRenderer {
             }
         }
 
-        // Helper: 1988 Virus / Amiga beveled steel-slate tactical frame (zero generic web-card glow!)
+        // Helper: 1988 Virus / Amiga symmetric beveled steel-slate tactical frame
         func addVirusBevelPanel(x bx: Float, y by: Float, w bw: Float, h bh: Float, accent: SIMD4<Float>) {
             addRect(bx, by, bw, bh, color: SIMD4<Float>(0.04, 0.055, 0.095, 0.90))
-            // Classic 2-tone Amiga steel bevel: bright top-left, dark bottom-right
-            let hi = SIMD4<Float>(0.54, 0.62, 0.74, 0.92)
-            let lo = SIMD4<Float>(0.01, 0.02, 0.04, 0.96)
-            addRect(bx, by, bw, 1.1, color: hi)
-            addRect(bx, by, 1.1, bh, color: hi)
-            addRect(bx, by + bh - 1.2, bw, 1.2, color: lo)
-            addRect(bx + bw - 1.2, by, 1.2, bh, color: lo)
-            // Sharp inner tactical accent stripe + corner ticks
-            addRect(bx + 2.5, by + 2.2, bw - 5.0, 0.9, color: accent)
-            addRect(bx + 2.5, by + bh - 3.1, bw - 5.0, 0.9, color: accent * SIMD4<Float>(1, 1, 1, 0.55))
+            let rim = SIMD4<Float>(0.46, 0.54, 0.66, 0.90)
+            let hi = SIMD4<Float>(0.62, 0.70, 0.82, 0.92)
+            let lo = SIMD4<Float>(0.01, 0.02, 0.04, 0.95)
+            addRect(bx, by, bw, 1.0, color: hi)
+            addRect(bx, by, 1.0, bh, color: rim)
+            addRect(bx + bw - 1.0, by, 1.0, bh, color: rim)
+            addRect(bx, by + bh - 1.0, bw, 1.0, color: lo)
+            // Exact symmetric top & bottom tactical accent stripes
+            addRect(bx + 2.6, by + 2.4, bw - 5.2, 0.9, color: accent)
+            addRect(bx + 2.6, by + bh - 3.3, bw - 5.2, 0.9, color: accent)
+        }
+        func centerTextY(_ centerY: Float, size: Float) -> Float {
+            hdMode ? (centerY + 0.8 - 0.443 * size) : (centerY - 4.0)
         }
 
         // Mode banners
@@ -3298,20 +3301,26 @@ final class MetalRenderer {
                 addCenteredHudText(y: by + 94, size: 6.8, color: SIMD4<Float>(0.86, 0.94, 1.0, 1), text: "PRESS TO PLAY")
             }
         } else if game.mode == .gameOver || (!game.cheatInfiniteLives && game.mode == .dying && game.lives <= 1 && game.modeTimer >= 16) {
-            let bx: Float = 88, by: Float = 84, bw: Float = 144, bh: Float = 28
+            let isOver = (game.mode == .gameOver)
+            let bx: Float = 80, bw: Float = 160
+            let bh: Float = isOver ? 48 : 30
+            let by: Float = isOver ? 74 : 83
             if hdMode {
-                addVirusBevelPanel(x: bx, y: by, w: bw, h: bh, accent: SIMD4<Float>(1.0, 0.24, 0.24, 0.95))
+                addVirusBevelPanel(x: bx, y: by, w: bw, h: bh, accent: SIMD4<Float>(1.0, 0.24, 0.24, 0.92))
             } else {
                 addRect(bx, by, bw, bh, color: SIMD4<Float>(0.03, 0.04, 0.10, 0.86))
             }
-            addCenteredHudText(y: by + 8.5, size: 10.6, color: SIMD4<Float>(1, 0.30, 0.25, 1), text: "GAME OVER")
-            if game.mode == .gameOver {
-                addCenteredHudText(y: 174, size: 7.2, color: SIMD4<Float>(1, 1, 1, 1), text: "PRESS TO PLAY")
+            if isOver {
+                addCenteredHudText(y: centerTextY(by + 16.5, size: 11.4), size: 11.4, color: SIMD4<Float>(1.0, 0.28, 0.24, 1.0), text: "GAME OVER")
+                addRect(bx + 18, by + 28.5, bw - 36, 0.7, color: SIMD4<Float>(0.46, 0.54, 0.66, 0.45))
+                addCenteredHudText(y: centerTextY(by + 37.5, size: 6.8), size: 6.8, color: SIMD4<Float>(0.96, 0.98, 1.0, 1.0), text: "PRESS TO PLAY")
+            } else {
+                addCenteredHudText(y: centerTextY(by + bh * 0.5, size: 11.4), size: 11.4, color: SIMD4<Float>(1.0, 0.28, 0.24, 1.0), text: "GAME OVER")
             }
         } else if game.demoMode {
             if hdMode {
-                addVirusBevelPanel(x: 84, y: 182, w: 152, h: 15, accent: SIMD4<Float>(1.0, 0.84, 0.22, 0.85))
-                addCenteredHudText(y: 186.2, size: 6.8, color: SIMD4<Float>(1.0, 0.90, 0.30, 1.0), text: "DEMO - PRESS TO PLAY")
+                addVirusBevelPanel(x: 84, y: 182, w: 152, h: 15, accent: SIMD4<Float>(1.0, 0.84, 0.22, 0.88))
+                addCenteredHudText(y: centerTextY(189.5, size: 6.8), size: 6.8, color: SIMD4<Float>(1.0, 0.90, 0.30, 1.0), text: "DEMO - PRESS TO PLAY")
             } else {
                 addCenteredHudText(y: 188, color: assets.colorRGBA(7), text: "DEMO - PRESS TO PLAY")
             }

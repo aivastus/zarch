@@ -2445,13 +2445,20 @@ export class WebGLVirusRenderer {
 
   addVirusBevelPanel(bx, by, bw, bh, accent) {
     this.addRect(bx, by, bw, bh, [0.04, 0.055, 0.095, 0.90]);
-    const hi = [0.54, 0.62, 0.74, 0.92], lo = [0.01, 0.02, 0.04, 0.96];
-    this.addRect(bx, by, bw, 1.1, hi);
-    this.addRect(bx, by, 1.1, bh, hi);
-    this.addRect(bx, by + bh - 1.2, bw, 1.2, lo);
-    this.addRect(bx + bw - 1.2, by, 1.2, bh, lo);
-    this.addRect(bx + 2.5, by + 2.2, bw - 5.0, 0.9, accent);
-    this.addRect(bx + 2.5, by + bh - 3.1, bw - 5.0, 0.9, [accent[0], accent[1], accent[2], accent[3] * 0.55]);
+    // Symmetric metallic outer rim + inner bevel highlights
+    const rim = [0.46, 0.54, 0.66, 0.90], hi = [0.62, 0.70, 0.82, 0.92], lo = [0.01, 0.02, 0.04, 0.95];
+    this.addRect(bx, by, bw, 1.0, hi);
+    this.addRect(bx, by, 1.0, bh, rim);
+    this.addRect(bx + bw - 1.0, by, 1.0, bh, rim);
+    this.addRect(bx, by + bh - 1.0, bw, 1.0, lo);
+    // Exact symmetric top & bottom tactical accent stripes
+    this.addRect(bx + 2.6, by + 2.4, bw - 5.2, 0.9, accent);
+    this.addRect(bx + 2.6, by + bh - 3.3, bw - 5.2, 0.9, accent);
+  }
+
+  centerTextY(centerY, size) {
+    // Visual ink center of our 64x64 chamfered font cell sits at y - 0.8 + 0.443 * size
+    return this.hdMode ? (centerY + 0.8 - 0.443 * size) : (centerY - 4.0);
   }
 
   addClassicGlyph(x, y, c, ch) {
@@ -2746,15 +2753,23 @@ export class WebGLVirusRenderer {
       this.addHudText(82, by + 68, 7.6, [1.0, 0.90, 0.32, 1], `BONUS:      ${game.tallyBonus}`);
       if (game.tallyRemaining <= 0) this.addCenteredHudText(160, by + 94, 6.8, [0.86, 0.94, 1.0, 1], 'PRESS TO PLAY');
     } else if (game.mode === 5 || (!game.cheatInfiniteLives && game.mode === 3 && game.lives <= 1 && game.modeTimer >= 16)) {
-      const bx = 88, by = 84, bw = 144, bh = 28;
-      if (this.hdMode) this.addVirusBevelPanel(bx, by, bw, bh, [1.0, 0.24, 0.24, 0.95]);
+      const isOver = (game.mode === 5);
+      const bx = 80, bw = 160;
+      const bh = isOver ? 48 : 30;
+      const by = isOver ? 74 : 83;
+      if (this.hdMode) this.addVirusBevelPanel(bx, by, bw, bh, [1.0, 0.24, 0.24, 0.92]);
       else this.addRect(bx, by, bw, bh, [0.03, 0.04, 0.10, 0.86]);
-      this.addCenteredHudText(160, by + 8.5, 10.6, [1, 0.30, 0.25, 1], 'GAME OVER');
-      if (game.mode === 5) this.addCenteredHudText(160, 174, 7.2, [1, 1, 1, 1], 'PRESS TO PLAY');
+      if (isOver) {
+        this.addCenteredHudText(160, this.centerTextY(by + 16.5, 11.4), 11.4, [1.0, 0.28, 0.24, 1.0], 'GAME OVER');
+        this.addRect(bx + 18, by + 28.5, bw - 36, 0.7, [0.46, 0.54, 0.66, 0.45]);
+        this.addCenteredHudText(160, this.centerTextY(by + 37.5, 6.8), 6.8, [0.96, 0.98, 1.0, 1.0], 'PRESS TO PLAY');
+      } else {
+        this.addCenteredHudText(160, this.centerTextY(by + bh * 0.5, 11.4), 11.4, [1.0, 0.28, 0.24, 1.0], 'GAME OVER');
+      }
     } else if (game.demoMode) {
       if (this.hdMode) {
-        this.addVirusBevelPanel(84, 182, 152, 15, [1.0, 0.84, 0.22, 0.85]);
-        this.addCenteredHudText(160, 186.2, 6.8, [1.0, 0.90, 0.30, 1.0], 'DEMO - PRESS TO PLAY');
+        this.addVirusBevelPanel(84, 182, 152, 15, [1.0, 0.84, 0.22, 0.88]);
+        this.addCenteredHudText(160, this.centerTextY(189.5, 6.8), 6.8, [1.0, 0.90, 0.30, 1.0], 'DEMO - PRESS TO PLAY');
       } else {
         this.addCenteredHudText(160, 188, 8.0, this.assets.colorRGBA(7), 'DEMO - PRESS TO PLAY');
       }
