@@ -165,15 +165,16 @@ fragment float4 fragment_sky_hd(OutSky in [[stage_in]],
     float sunGlow = exp(-length(pAspect - float2(sunScreen.x * aspect, sunScreen.y)) * 2.4);
     sky += float3(0.18, 0.11, 0.07) * sunGlow * (1.0 - below);
 
-    // Faint diagonal nebula / Milky Way dust band
-    float nebCoord = (in.ndc.x * 0.7 + in.ndc.y * 1.1) * 3.0 + u.terrainInfo.x * 0.0012;
+    // Faint diagonal nebula / Milky Way dust band (continuous unwrapped sky scroll in flashPos.w? No: use sunDir.w!)
+    float skyScroll = u.sunDir.w;
+    float nebCoord = (in.ndc.x * 0.7 + in.ndc.y * 1.1) * 3.0 + skyScroll * 0.0012;
     float neb = fbm2(float2(nebCoord, in.ndc.y * 2.8 - in.ndc.x * 1.4));
     float nebMask = smoothstep(0.15, 0.65, h) * smoothstep(0.42, 0.80, neb);
     sky += float3(0.04, 0.055, 0.12) * nebMask;
 
     // Crisp multi-layer twinkling procedural starfield (only above horizon)
     if (h > 0.02) {
-        float camScroll = u.terrainInfo.x * 0.015;
+        float camScroll = skyScroll * 0.015;
         for (int layer = 0; layer < 2; layer++) {
             float scale = (layer == 0) ? 46.0 : 92.0;
             float2 sc = float2((in.ndc.x * aspect + camScroll * (layer == 0 ? 0.35 : 0.18)) * scale, in.ndc.y * scale);
@@ -806,8 +807,11 @@ final class MetalRenderer {
     var verts2DFont: [Vertex2D] = []
     var verts2DRetinaFont: [Vertex2D] = []
 
-    // Persistent 3D night-sky starfield (Classic mode)
+    // Persistent 3D night-sky starfield (Classic mode) & monotonic sky scroll (no 16-bit wrap jump!)
     var stars: [(pos: SIMD3<Float>, size: Float, col: SIMD4<Float>)] = []
+    var skyScrollTiles: Float = 0.0
+    var lastCamXForSky: Int16 = 0x0400
+    var hasLastCamXForSky: Bool = false
 
     // User-toggleable hardware 3D modes
     var hdMode: Bool = true            // H: 2026 HD High-Poly Metal + PBR + Retina HUD vs 1988 Classic
@@ -1031,6 +1035,16 @@ final class MetalRenderer {
         let fracX = camXf - centerTx * 256.0
         let fracZ = camZf - centerTz * 256.0
 
+        // Accumulate wrap-safe continuous sky scroll (zero jump across +32767 -> -32768 world seam!)
+        if hasLastCamXForSky {
+            let stepDelta = Int16(bitPattern: UInt16(bitPattern: game.camX) &- UInt16(bitPattern: lastCamXForSky))
+            skyScrollTiles += Float(stepDelta) / 256.0
+        }
+        lastCamXForSky = game.camX
+        hasLastCamXForSky = true
+        let subStepDelta = Int16(bitPattern: UInt16(bitPattern: game.camX) &- UInt16(bitPattern: game.prevCamX))
+        let skyScrollInterp = skyScrollTiles - Float(subStepDelta) * (1.0 - a) / 256.0
+
         // Compute dynamic thruster & explosion lights in camera space
         var thrPos = SIMD4<Float>(0, 0, 0, 0)
         if !game.landerDead && (game.landerThrusting || game.mode == .menuLander) {
@@ -1050,7 +1064,7 @@ final class MetalRenderer {
         let isWorldDim = !(game.mode == .playing || game.mode == .dying)
         var uniforms = Uniforms3D(
             viewProj: viewProj,
-            sunDir: SIMD4<Float>(0.42, -0.78, -0.46, 0.0),
+            sunDir: SIMD4<Float>(0.42, -0.78, -0.46, skyScrollInterp),
             fogColor: hdMode ? SIMD4<Float>(0.075, 0.115, 0.22, 1.0) : SIMD4<Float>(0.015, 0.02, 0.05, 1.0),
             fogParams: SIMD4<Float>(
                 hdMode ? 5200.0 : (extendedHorizon ? 4200.0 : 2800.0),
@@ -1807,10 +1821,10 @@ final class MetalRenderer {
             }
         } else {
             addRect(startX, 0, 320 - startX, 15, color: assets.colorRGBA(14))
-            addRect(startX, 15, 320 - startX, 1, color: assets.colorRGBA(13))
-            addHudText(81, 0, color: assets.colorRGBA(13), text: "score")
-            addHudText(205, 0, color: assets.colorRGBA(13), text: "wave")
-            addHudText(264, 0, color: assets.colorRGBA(13), text: "hi-score")
+            addRect(startX, 15, 320 - startX, 1, color: assets.colorRGBA(6))
+            addHudText(81, 0, color: assets.colorRGBA(6), text: "score")
+            addHudText(205, 0, color: assets.colorRGBA(6), text: "wave")
+            addHudText(264, 0, color: assets.colorRGBA(6), text: "hi-score")
             addHudText(104, 6, color: assets.colorRGBA(15), text: "\(game.score)")
             addHudText(218, 6, color: assets.colorRGBA(15), text: "\(game.wave + 1)")
             addHudText(262, 6, color: assets.colorRGBA(15), text: "\(game.highScore)")

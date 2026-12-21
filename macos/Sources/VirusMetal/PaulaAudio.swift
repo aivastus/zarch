@@ -101,15 +101,16 @@ final class PaulaAudioEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        // Match existing sfxId
+        // Match existing sfxId (compare low byte matching 68000 CMP.B)
         for i in 0..<4 {
-            if channels[i].duration != 0 && channels[i].sfxId == matchId {
+            if channels[i].duration != 0 && Int16(Int8(truncatingIfNeeded: channels[i].sfxId)) == matchId {
                 if (desc.nextSfx & 0x8000) != 0 {
                     if (desc.nextSfx & 0x4000) != 0 { return }
                     channels[i].volFixed = desc.volFixed &+ volOffset
                     return
                 }
-                let oldHi = channels[i].waveOff & 0x8000
+                let sameWave = (channels[i].waveOff & 0x7FFF) == (desc.waveOff & 0x7FFF)
+                let oldHi = sameWave ? (channels[i].waveOff & 0x8000) : 0
                 loadChannel(&channels[i], desc, volOffset)
                 channels[i].waveOff |= oldHi
                 return
@@ -167,12 +168,13 @@ final class PaulaAudioEngine {
                     let nxt = Int(channels[i].nextSfx & 0xFF)
                     if nxt != 0 && nxt < assets.audioSfx.count {
                         let nd = assets.audioSfx[nxt]
+                        let sameWave = (channels[i].waveOff & 0x7FFF) == (nd.waveOff & 0x7FFF)
                         channels[i].duration = nd.duration
                         channels[i].sfxId = nd.sfxId
                         channels[i].priority = nd.priority
                         channels[i].nextSfx = nd.nextSfx
                         channels[i].volDelta = nd.volDelta
-                        channels[i].waveOff = nd.waveOff | 0x8000
+                        channels[i].waveOff = sameWave ? (nd.waveOff | 0x8000) : (nd.waveOff & 0x7FFF)
                         channels[i].perFixed = nd.perFixed
                         channels[i].perDelta = nd.perDelta
                         continue

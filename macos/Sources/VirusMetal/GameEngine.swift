@@ -53,6 +53,7 @@ enum SeederState { case waiting, cruising, landing, seeding, takeoff }
 enum MutantState { case waiting, patrol, seekTree, chasePlayer }
 
 struct Enemy {
+    var id: UInt32 = 0
     var kind: EnemyKind
     var x: Int16, y: Int16, z: Int16
     var prevX: Int16, prevY: Int16, prevZ: Int16
@@ -70,7 +71,7 @@ struct Enemy {
     var steerYaw: UInt8 = 0
     var steerPitchUp = false
     var steerYawNeg = false
-    var targetIdx: Int = 0
+    var targetId: UInt32 = 0
 
     // Render snapshot
     var modelId: ModelId? = nil
@@ -151,7 +152,8 @@ final class VirusGameEngine {
     var demoSteerYaw: UInt8 = 0
     var demoPitchUp = false
     var demoYawNeg = false
-    var demoTargetIdx: Int = 0
+    var demoTargetId: UInt32 = 0
+    var nextEnemyId: UInt32 = 1
 
     // Menu spinning lander
     var menuPitch: UInt16 = 0x4000, prevMenuPitch: UInt16 = 0x4000
@@ -197,8 +199,42 @@ final class VirusGameEngine {
         self.particles.reserveCapacity(375)
         self.enemies.reserveCapacity(128)
         self.prng.reset()
+        self.loadPersistedHighScores()
         self.terrain.generate(worldId: 0, prng: &self.prng)
         self.spawnWave(0)
+    }
+
+    private func allocEnemyId() -> UInt32 {
+        let id = nextEnemyId
+        nextEnemyId &+= 1
+        if nextEnemyId == 0 { nextEnemyId = 1 }
+        return id
+    }
+
+    private func enemyIndex(forId id: UInt32) -> Int? {
+        guard id != 0 else { return nil }
+        return enemies.firstIndex(where: { $0.id == id && $0.active && $0.kind != .missile })
+    }
+
+    private func loadPersistedHighScores() {
+        let defaults = UserDefaults.standard
+        if let saved = defaults.array(forKey: "VirusHighScores") as? [[String: Any]], saved.count == 10 {
+            var loaded: [HighScoreEntry] = []
+            for item in saved {
+                if let sc = item["score"] as? Int, let nm = item["name"] as? String {
+                    loaded.append(HighScoreEntry(score: Int32(sc), name: nm))
+                }
+            }
+            if loaded.count == 10 {
+                highScores = loaded
+                highScore = max(highScore, loaded[0].score)
+            }
+        }
+    }
+
+    private func savePersistedHighScores() {
+        let payload: [[String: Any]] = highScores.map { ["score": Int($0.score), "name": $0.name] }
+        UserDefaults.standard.set(payload, forKey: "VirusHighScores")
     }
 
     func startNewGame(demo: Bool) {
@@ -258,6 +294,7 @@ final class VirusGameEngine {
                 let y = Int16(bitPattern: 0xF100)
                 if enemies.count < 128 {
                     enemies.append(Enemy(
+                        id: allocEnemyId(),
                         kind: kind, x: wx, y: y, z: wz, prevX: wx, prevY: y, prevZ: wz,
                         vx: vx, vy: 0, vz: vz, timer: delay
                     ))
@@ -498,6 +535,7 @@ final class VirusGameEngine {
             pos -= 1
         }
         highScores[pos] = HighScoreEntry(score: score, name: "PLAYER")
+        savePersistedHighScores()
     }
 
     private func stepHighScores(_ inp: InputState) {
@@ -601,7 +639,7 @@ final class VirusGameEngine {
             if fuel >= 1 {
                 fuel -= 1
                 audio.playSfx(10)
-                score -= 1
+                if score > 0 { score -= 1 }
                 let c0 = landerMat.col0High()
                 spawnJitteredParticle(
                     .playerBullet,
@@ -636,7 +674,7 @@ final class VirusGameEngine {
             let speedSum = abs(Int32(landerVx)) + Int32(landerVy) + abs(Int32(landerVz))
             let ux = UInt16(bitPattern: landerX)
             let uz = UInt16(bitPattern: landerZ)
-            if landerVy <= 0x28 && speedSum <= 0x28 && ux < 0x0800 && uz < 0x0800 {
+            if landerVy <= 0x28 && speedSum <= 0x28 && ux < terrain.padLimit && uz < terrain.padLimit {
                 landerY = 0x03CA
                 landerVx = 0; landerVy = 0; landerVz = 0
                 landerAirborne = false
@@ -721,20 +759,21 @@ final class VirusGameEngine {
     }
 
     private func launchHomingMissile() {
-        let target = findNearestEnemy() ?? 0
+        let targetId: UInt32 = findNearestEnemy().map { enemies[$0].id } ?? 0
         let c0 = landerMat.col0High()
         let mx = landerX &+ c0.x &+ c0.x
         let my = landerY &+ c0.y &+ c0.y
         let mz = landerZ &+ c0.z &+ c0.z
         if enemies.count < 128 {
             var e = Enemy(
+                id: allocEnemyId(),
                 kind: .missile, x: mx, y: my, z: mz, prevX: mx, prevY: my, prevZ: mz,
                 vx: c0.x &+ landerVx, vy: c0.y &+ landerVy, vz: c0.z &+ landerVz, timer: 120
             )
             e.active = true
             e.steerPitch = UInt8(truncatingIfNeeded: landerPitch >> 8)
             e.steerYaw = UInt8(truncatingIfNeeded: landerYaw >> 8)
-            e.targetIdx = target
+            e.targetId = targetId
             enemies.append(e)
         }
     }
@@ -744,10 +783,19 @@ final class VirusGameEngine {
             demoTakeoffTicks -= 1
             return (0, 0, true, false)
         }
-        if (frame & 7) == 0 { demoTargetIdx = findNearestEnemy() ?? 0 }
+        var targetIdx = enemyIndex(forId: demoTargetId)
+        if targetIdx == nil || (frame & 7) == 0 {
+            if let best = findNearestEnemy() {
+                demoTargetId = enemies[best].id
+                targetIdx = best
+            } else {
+                demoTargetId = 0
+                targetIdx = nil
+            }
+        }
         var tx: Int16 = 0x2000, ty: Int16 = 0x0100, tz: Int16 = 0x2000
-        if demoTargetIdx < enemies.count {
-            let e = enemies[demoTargetIdx]
+        if let idx = targetIdx {
+            let e = enemies[idx]
             tx = e.x &+ (e.vx &<< 2) &- (landerVx &<< 2)
             ty = e.y &+ (e.vy &<< 2) &- (landerVy &<< 2)
             tz = e.z &+ (e.vz &<< 2) &- (landerVz &<< 2)
@@ -1261,20 +1309,32 @@ final class VirusGameEngine {
                             enemies[i].mutantState = .chasePlayer
                         } else {
                             enemies[i].timer -= 1
-                            if enemies[i].timer <= 0 { enemies[i].timer = 0x40; enemies[i].mutantState = .seekTree }
+                            if enemies[i].timer <= 0 {
+                                enemies[i].timer = 0x40
+                                if terrain.currentMutatedTarget != nil {
+                                    enemies[i].mutantState = .seekTree
+                                }
+                            }
                             enemies[i].x &+= enemies[i].vx; enemies[i].z &+= enemies[i].vz
                             let fl = gs.height &- 0x0400
                             if enemies[i].y > fl { enemies[i].y = fl }
                         }
+                        enemies[i].modelId = .mutant
+                        enemies[i].modelMat = matIdentity
                     case .seekTree:
                         enemies[i].timer -= 1
                         if enemies[i].timer <= 0 { enemies[i].timer = 5; enemies[i].mutantState = .patrol }
-                        let tgt = terrain.mutatedTargets[0]
-                        let mat = updateSteeredCraft(&enemies[i], tgt.x, tgt.y, tgt.z, gs.height, 0x0300, false)
-                        let dt = manhattanDist(enemies[i].x, enemies[i].y, enemies[i].z, tgt.x, tgt.y, tgt.z)
-                        if dt <= 0x0A00 && ((Int(frame) + i) & 3) == 0 { enemyFireBullet(enemies[i], mat) }
-                        enemies[i].modelId = .mutant
-                        enemies[i].modelMat = mat
+                        if let tgt = terrain.currentMutatedTarget {
+                            let mat = updateSteeredCraft(&enemies[i], tgt.x, tgt.y, tgt.z, gs.height, 0x0300, false)
+                            let dt = manhattanDist(enemies[i].x, enemies[i].y, enemies[i].z, tgt.x, tgt.y, tgt.z)
+                            if dt <= 0x0A00 && ((Int(frame) + i) & 3) == 0 { enemyFireBullet(enemies[i], mat) }
+                            enemies[i].modelId = .mutant
+                            enemies[i].modelMat = mat
+                        } else {
+                            enemies[i].mutantState = .patrol
+                            enemies[i].modelId = .mutant
+                            enemies[i].modelMat = matIdentity
+                        }
                     case .chasePlayer:
                         if dp > 0x2300 {
                             enemies[i].timer = 5; enemies[i].mutantState = .patrol
@@ -1340,7 +1400,7 @@ final class VirusGameEngine {
                                 spawnJitteredParticle(.virusBomb, enemies[i].x, enemies[i].y, enemies[i].z, 0, 0x30, 0, 13, 250, 0)
                             }
                         }
-                    } else if ((Int(frame) + i) & 15) != 0 && gs.height != VirusTerrain.seaLevel {
+                    } else if ((Int(frame) + i) & 15) == 0 && gs.height != VirusTerrain.seaLevel {
                         terrain.infectAt(UInt16(bitPattern: enemies[i].x &+ (prng.nextWord() >> 4)),
                                          UInt16(bitPattern: enemies[i].z &+ (prng.nextWord() >> 4)))
                     }
@@ -1395,7 +1455,7 @@ final class VirusGameEngine {
                     let d = manhattanDist(enemies[i].x, enemies[i].y, enemies[i].z, landerX, landerY, landerZ)
                     if d <= 0x0B00 && ((Int(frame) + i) & 31) == 0 && enemies[i].hp >= 10 && enemies.count < 128 {
                         enemies[i].hp -= 1
-                        var md = Enemy(kind: .miniDrone, x: enemies[i].x, y: enemies[i].y, z: enemies[i].z,
+                        var md = Enemy(id: allocEnemyId(), kind: .miniDrone, x: enemies[i].x, y: enemies[i].y, z: enemies[i].z,
                                        prevX: enemies[i].x, prevY: enemies[i].y, prevZ: enemies[i].z,
                                        vx: 0, vy: 0x80, vz: 0, timer: 0x01FF)
                         md.active = true
@@ -1413,29 +1473,38 @@ final class VirusGameEngine {
                     spawnBigExplosion(enemies[i].x, enemies[i].y, enemies[i].z); alive = false
                 } else {
                     enemies[i].x &+= enemies[i].vx; enemies[i].y &+= enemies[i].vy; enemies[i].z &+= enemies[i].vz
-                    var tx = landerX, ty = landerY, tz = landerZ
-                    let tidx = enemies[i].targetIdx
-                    if tidx < enemies.count && enemies[tidx].kind != .missile {
-                        tx = enemies[tidx].x; ty = enemies[tidx].y; tz = enemies[tidx].z
+                    var tidx = enemyIndex(forId: enemies[i].targetId)
+                    if tidx == nil {
+                        // Original target died: re-acquire nearest active enemy (never target player lander!)
+                        if let best = findNearestEnemy() {
+                            enemies[i].targetId = enemies[best].id
+                            tidx = best
+                        } else {
+                            enemies[i].targetId = 0
+                        }
                     }
-                    var sp = enemies[i].steerPitch
-                    var sy = enemies[i].steerYaw
-                    var spu = enemies[i].steerPitchUp
-                    var syn = enemies[i].steerYawNeg
-                    steer3D(enemies[i].x, enemies[i].y, enemies[i].z, tx, ty, tz, gs.height,
-                            &sp, &sy, &spu, &syn, 4, 14)
-                    enemies[i].steerPitch = sp
-                    enemies[i].steerYaw = sy
-                    enemies[i].steerPitchUp = spu
-                    enemies[i].steerYawNeg = syn
+                    if let idx = tidx {
+                        let tx = enemies[idx].x, ty = enemies[idx].y, tz = enemies[idx].z
+                        var sp = enemies[i].steerPitch
+                        var sy = enemies[i].steerYaw
+                        var spu = enemies[i].steerPitchUp
+                        var syn = enemies[i].steerYawNeg
+                        steer3D(enemies[i].x, enemies[i].y, enemies[i].z, tx, ty, tz, gs.height,
+                                &sp, &sy, &spu, &syn, 4, 14)
+                        enemies[i].steerPitch = sp
+                        enemies[i].steerYaw = sy
+                        enemies[i].steerPitchUp = spu
+                        enemies[i].steerYawNeg = syn
+                    }
                     let mat = Mat3Fixed.fromPitchYaw(UInt16(enemies[i].steerPitch) << 8, UInt16(enemies[i].steerYaw) << 8, assets: assets)
                     let c0 = mat.col0High()
                     enemies[i].vx = max(-0xA0, min(0xA0, (enemies[i].vx &+ (c0.x >> 2)) &- (enemies[i].vx >> 4)))
                     enemies[i].vy = max(-0xA0, min(0xA0, (enemies[i].vy &+ (c0.y >> 2)) &- (enemies[i].vy >> 4)))
                     enemies[i].vz = max(-0xA0, min(0xA0, (enemies[i].vz &+ (c0.z >> 2)) &- (enemies[i].vz >> 4)))
-                    if tidx < enemies.count && enemies[tidx].kind != .missile {
+                    if let idx = tidx {
+                        let tx = enemies[idx].x, ty = enemies[idx].y, tz = enemies[idx].z
                         if manhattanDist(enemies[i].x, enemies[i].y, enemies[i].z, tx, ty, tz) <= 0x0240 {
-                            enemies[tidx].hitFlag = true; enemies[tidx].instantKill = true
+                            enemies[idx].hitFlag = true; enemies[idx].instantKill = true
                             spawnBigExplosion(enemies[i].x, enemies[i].y, enemies[i].z); alive = false
                         }
                     }

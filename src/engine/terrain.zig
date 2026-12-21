@@ -27,7 +27,11 @@ pub const Terrain = struct {
     radar_map: [64 * 64]u8 = undefined,
 
     /// Queue of up to 4 recently infected trees for Mutants to seek ($10e4..$10fb)
-    mutated_targets: [4][3]i16 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+    mutated_targets: [4]?[3]i16 = .{ null, null, null, null },
+
+    pub fn currentMutatedTarget(self: *const Terrain) ?[3]i16 {
+        return self.mutated_targets[0];
+    }
 
     pub fn padLimit(self: *const Terrain) u16 {
         return if (self.world_id == 0) 0x0900 else 0x0A00;
@@ -148,6 +152,7 @@ pub const Terrain = struct {
         }
 
         @memset(&self.tile_map, 0);
+        self.mutated_targets = .{ null, null, null, null };
 
         // Place random scenery on land ($644d2..$6454a)
         const placements = [_]struct { count: usize, kind: u8 }{
@@ -243,12 +248,21 @@ pub const Terrain = struct {
         tp.* |= 0x20;
         const obj = tp.* & 0x1F;
         if (obj >= 1 and obj < 4) {
-            // Mutated tree! Push into target queue ($10f6)
-            self.mutated_targets[3] = .{
+            // Mutated tree! Push into first free slot (or slot 3 if full)
+            const pos: [3]i16 = .{
                 @bitCast(wx),
                 s.height -% 0x00B8,
                 @bitCast(wz),
             };
+            var placed = false;
+            for (&self.mutated_targets) |*slot| {
+                if (slot.* == null) {
+                    slot.* = pos;
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) self.mutated_targets[3] = pos;
         }
     }
 
@@ -267,14 +281,24 @@ pub const Terrain = struct {
         }
     }
 
-    /// Exact port of SUB_64356: shift mutated-tree target queue if slot 0 was destroyed.
+    /// Shift mutated-tree target queue if slot 0 was destroyed or empty.
     pub fn updateMutatedQueue(self: *Terrain) void {
-        const t = self.tileAt(@bitCast(self.mutated_targets[0][0]), @bitCast(self.mutated_targets[0][2]));
+        const t0 = self.mutated_targets[0] orelse {
+            if (self.mutated_targets[1] != null or self.mutated_targets[2] != null or self.mutated_targets[3] != null) {
+                self.mutated_targets[0] = self.mutated_targets[1];
+                self.mutated_targets[1] = self.mutated_targets[2];
+                self.mutated_targets[2] = self.mutated_targets[3];
+                self.mutated_targets[3] = null;
+            }
+            return;
+        };
+        const t = self.tileAt(@bitCast(t0[0]), @bitCast(t0[2]));
         const obj = t & 0x1F;
         if (obj == 0 or (obj & 0x10) != 0) {
             self.mutated_targets[0] = self.mutated_targets[1];
             self.mutated_targets[1] = self.mutated_targets[2];
             self.mutated_targets[2] = self.mutated_targets[3];
+            self.mutated_targets[3] = null;
         }
     }
 

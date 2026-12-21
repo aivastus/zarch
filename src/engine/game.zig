@@ -117,7 +117,8 @@ const Enemy = struct {
     steer_yaw: u8 = 0,
     steer_pitch_up: bool = false,
     steer_yaw_neg: bool = false,
-    target_idx: usize = 0,
+    id: u32 = 0,
+    target_id: u32 = 0,
 };
 
 const HighScoreEntry = struct {
@@ -180,7 +181,8 @@ pub const Game = struct {
     demo_steer_yaw: u8 = 0,
     demo_pitch_up: bool = false,
     demo_yaw_neg: bool = false,
-    demo_target_idx: usize = 0,
+    demo_target_id: u32 = 0,
+    next_enemy_id: u32 = 1,
 
     // Camera ($107e..$1082)
     cam_x: i16 = 0x0400,
@@ -334,11 +336,26 @@ pub const Game = struct {
         if (w == 9) self.terrain.generate(2, &self.prng);
     }
 
-    fn addEnemy(self: *Game, e: Enemy) void {
+    fn addEnemy(self: *Game, e_in: Enemy) void {
         if (self.enemy_count < MAX_ENEMIES) {
+            var e = e_in;
+            if (e.id == 0) {
+                e.id = self.next_enemy_id;
+                self.next_enemy_id +%= 1;
+                if (self.next_enemy_id == 0) self.next_enemy_id = 1;
+            }
             self.enemies[self.enemy_count] = e;
             self.enemy_count += 1;
         }
+    }
+
+    fn enemyIndexById(self: *const Game, id: u32) ?usize {
+        if (id == 0) return null;
+        for (0..self.enemy_count) |i| {
+            const e = self.enemies[i];
+            if (e.id == id and e.active and e.kind != .missile) return i;
+        }
+        return null;
     }
 
     fn addParticle(self: *Game, p: Particle) void {
@@ -805,7 +822,7 @@ pub const Game = struct {
             if (self.fuel >= 1) {
                 self.fuel -= 1;
                 self.audio.playSfx(10);
-                self.score -= 1; // Every round costs 1 point!
+                if (self.score > 0) self.score -= 1; // Every round costs 1 point (clamped >= 0)
                 const c0 = self.lander_mat.col0High();
                 self.spawnJitteredParticle(
                     .player_bullet,
@@ -851,7 +868,8 @@ pub const Game = struct {
                 @as(i32, @intCast(@abs(self.lander_vz)));
             const ux: u16 = @bitCast(self.lander_x);
             const uz: u16 = @bitCast(self.lander_z);
-            if (self.lander_vy <= 0x28 and speed_sum <= 0x28 and ux < 0x0800 and uz < 0x0800) {
+            const pad_lim = self.terrain.padLimit();
+            if (self.lander_vy <= 0x28 and speed_sum <= 0x28 and ux < pad_lim and uz < pad_lim) {
                 // Safe landing!
                 self.lander_y = 0x03CA;
                 self.lander_vx = 0;
@@ -964,7 +982,7 @@ pub const Game = struct {
     }
 
     fn launchHomingMissile(self: *Game) void {
-        const target = self.findNearestEnemy() orelse 0;
+        const target_id: u32 = if (self.findNearestEnemy()) |idx| self.enemies[idx].id else 0;
         const c0 = self.lander_mat.col0High();
         self.addEnemy(.{
             .kind = .missile,
@@ -978,7 +996,7 @@ pub const Game = struct {
             .active = true,
             .steer_pitch = @truncate(self.lander_pitch >> 8),
             .steer_yaw = @truncate(self.lander_yaw >> 8),
-            .target_idx = target,
+            .target_id = target_id,
         });
     }
 
@@ -988,14 +1006,21 @@ pub const Game = struct {
             self.demo_takeoff_ticks -= 1;
             return .{ .pitch = 0, .yaw = 0, .thrust = true, .fire = false };
         }
-        if ((self.frame & 7) == 0) {
-            self.demo_target_idx = self.findNearestEnemy() orelse 0;
+        var target_idx = self.enemyIndexById(self.demo_target_id);
+        if (target_idx == null or (self.frame & 7) == 0) {
+            if (self.findNearestEnemy()) |best| {
+                self.demo_target_id = self.enemies[best].id;
+                target_idx = best;
+            } else {
+                self.demo_target_id = 0;
+                target_idx = null;
+            }
         }
         var tx: i16 = 0x2000;
         var ty: i16 = 0x0100;
         var tz: i16 = 0x2000;
-        if (self.demo_target_idx < self.enemy_count) {
-            const e = self.enemies[self.demo_target_idx];
+        if (target_idx) |idx| {
+            const e = self.enemies[idx];
             tx = e.x +% (e.vx << 2) -% (self.lander_vx << 2);
             ty = e.y +% (e.vy << 2) -% (self.lander_vy << 2);
             tz = e.z +% (e.vz << 2) -% (self.lander_vz << 2);
@@ -1691,24 +1716,32 @@ pub const Game = struct {
                                 e.timer -= 1;
                                 if (e.timer <= 0) {
                                     e.timer = 0x40;
-                                    e.mutant_state = .seek_tree;
+                                    if (self.terrain.currentMutatedTarget() != null) {
+                                        e.mutant_state = .seek_tree;
+                                    }
                                 }
                                 e.x +%= e.vx;
                                 e.z +%= e.vz;
                                 const floor_y = gs.height -% 0x0400;
                                 if (e.y > floor_y) e.y = floor_y;
                             }
+                            model_id = .mutant;
+                            model_mat = self.mat_identity;
                         } else if (e.mutant_state == .seek_tree) {
                             e.timer -= 1;
                             if (e.timer <= 0) {
                                 e.timer = 5;
                                 e.mutant_state = .patrol;
                             }
-                            const tgt = self.terrain.mutated_targets[0];
-                            model_mat = self.updateSteeredCraft(e, tgt[0], tgt[1], tgt[2], gs.height, 0x0300, false);
-                            const dt = math.manhattanDist(e.x, e.y, e.z, tgt[0], tgt[1], tgt[2]);
-                            if (dt <= 0x0A00 and ((self.frame +% @as(u16, @intCast(i))) & 3) == 0) {
-                                self.enemyFireBullet(e, model_mat);
+                            if (self.terrain.currentMutatedTarget()) |tgt| {
+                                model_mat = self.updateSteeredCraft(e, tgt[0], tgt[1], tgt[2], gs.height, 0x0300, false);
+                                const dt = math.manhattanDist(e.x, e.y, e.z, tgt[0], tgt[1], tgt[2]);
+                                if (dt <= 0x0A00 and ((self.frame +% @as(u16, @intCast(i))) & 3) == 0) {
+                                    self.enemyFireBullet(e, model_mat);
+                                }
+                            } else {
+                                e.mutant_state = .patrol;
+                                model_mat = self.mat_identity;
                             }
                             model_id = .mutant;
                         } else {
@@ -1790,7 +1823,7 @@ pub const Game = struct {
                                     self.spawnJitteredParticle(.virus_bomb, e.x, e.y, e.z, 0, 0x30, 0, 13, 250, 0);
                                 }
                             }
-                        } else if (((self.frame +% @as(u16, @intCast(i))) & 15) != 0 and gs.height != terrain_mod.SEA_LEVEL) {
+                        } else if (((self.frame +% @as(u16, @intCast(i))) & 15) == 0 and gs.height != terrain_mod.SEA_LEVEL) {
                             // Far bomber quietly infects terrain below
                             const ix: u16 = @bitCast(e.x +% (self.prng.nextWord() >> 4));
                             const iz: u16 = @bitCast(e.z +% (self.prng.nextWord() >> 4));
@@ -1889,24 +1922,27 @@ pub const Game = struct {
                         e.x +%= e.vx;
                         e.y +%= e.vy;
                         e.z +%= e.vz;
-                        var tx = self.lander_x;
-                        var ty = self.lander_y;
-                        var tz = self.lander_z;
-                        if (e.target_idx < self.enemy_count and self.enemies[e.target_idx].kind != .missile) {
-                            const t = self.enemies[e.target_idx];
-                            tx = t.x;
-                            ty = t.y;
-                            tz = t.z;
+                        var tidx = self.enemyIndexById(e.target_id);
+                        if (tidx == null) {
+                            if (self.findNearestEnemy()) |best| {
+                                e.target_id = self.enemies[best].id;
+                                tidx = best;
+                            } else {
+                                e.target_id = 0;
+                            }
                         }
-                        self.steer3D(e.x, e.y, e.z, tx, ty, tz, gs.height, &e.steer_pitch, &e.steer_yaw, &e.steer_pitch_up, &e.steer_yaw_neg, 4, 14);
+                        if (tidx) |idx| {
+                            const t = self.enemies[idx];
+                            self.steer3D(e.x, e.y, e.z, t.x, t.y, t.z, gs.height, &e.steer_pitch, &e.steer_yaw, &e.steer_pitch_up, &e.steer_yaw_neg, 4, 14);
+                        }
                         model_mat = math.Mat3.fromPitchYaw(@as(u16, e.steer_pitch) << 8, @as(u16, e.steer_yaw) << 8);
                         const c0 = model_mat.col0High();
                         e.vx = std.math.clamp((e.vx +% (c0.x >> 2)) -% (e.vx >> 4), -0xA0, 0xA0);
                         e.vy = std.math.clamp((e.vy +% (c0.y >> 2)) -% (e.vy >> 4), -0xA0, 0xA0);
                         e.vz = std.math.clamp((e.vz +% (c0.z >> 2)) -% (e.vz >> 4), -0xA0, 0xA0);
 
-                        if (e.target_idx < self.enemy_count and self.enemies[e.target_idx].kind != .missile) {
-                            const t = &self.enemies[e.target_idx];
+                        if (tidx) |idx| {
+                            const t = &self.enemies[idx];
                             if (math.manhattanDist(e.x, e.y, e.z, t.x, t.y, t.z) <= 0x0240) {
                                 t.hit_flag = true;
                                 t.instant_kill = true;

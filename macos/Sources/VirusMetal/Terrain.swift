@@ -16,7 +16,9 @@ final class VirusTerrain {
     var heightMap = [UInt8](repeating: 0, count: 256 * 256)
     var tileMap = [UInt8](repeating: 0, count: 256 * 256)
     var radarMap = [UInt8](repeating: 0, count: 64 * 64)
-    var mutatedTargets: [SIMD3<Int16>] = Array(repeating: .zero, count: 4)
+    var mutatedTargets: [SIMD3<Int16>?] = Array(repeating: nil, count: 4)
+
+    var currentMutatedTarget: SIMD3<Int16>? { mutatedTargets[0] }
 
     init(assets: VirusAssets) {
         self.assets = assets
@@ -121,6 +123,7 @@ final class VirusTerrain {
         }
 
         tileMap = [UInt8](repeating: 0, count: 256 * 256)
+        mutatedTargets = Array(repeating: nil, count: 4)
 
         let placements: [(Int, UInt8)] = [
             (0x120, 4), (0x080, 1), (0x100, 5), (0x300, 6), (0x180, 3),
@@ -200,7 +203,12 @@ final class VirusTerrain {
         tileMap[idx] |= 0x20
         let obj = tileMap[idx] & 0x1F
         if obj >= 1 && obj < 4 {
-            mutatedTargets[3] = SIMD3<Int16>(Int16(bitPattern: wx), s.height &- 0x00B8, Int16(bitPattern: wz))
+            let pos = SIMD3<Int16>(Int16(bitPattern: wx), s.height &- 0x00B8, Int16(bitPattern: wz))
+            if let emptyIdx = mutatedTargets.firstIndex(where: { $0 == nil }) {
+                mutatedTargets[emptyIdx] = pos
+            } else {
+                mutatedTargets[3] = pos
+            }
         }
     }
 
@@ -219,13 +227,23 @@ final class VirusTerrain {
     }
 
     func updateMutatedQueue() {
-        let t0 = mutatedTargets[0]
+        guard let t0 = mutatedTargets[0] else {
+            // Pull next non-nil target forward if slot 0 is empty
+            if mutatedTargets[1] != nil || mutatedTargets[2] != nil || mutatedTargets[3] != nil {
+                mutatedTargets[0] = mutatedTargets[1]
+                mutatedTargets[1] = mutatedTargets[2]
+                mutatedTargets[2] = mutatedTargets[3]
+                mutatedTargets[3] = nil
+            }
+            return
+        }
         let tb = tileMap[tileIndexAt(UInt16(bitPattern: t0.x), UInt16(bitPattern: t0.z))]
         let obj = tb & 0x1F
         if obj == 0 || (obj & 0x10) != 0 {
             mutatedTargets[0] = mutatedTargets[1]
             mutatedTargets[1] = mutatedTargets[2]
             mutatedTargets[2] = mutatedTargets[3]
+            mutatedTargets[3] = nil
         }
     }
 

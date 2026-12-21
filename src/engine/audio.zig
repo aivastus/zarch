@@ -97,15 +97,17 @@ pub const AudioEngine = struct {
         const desc = readSfx(sfx_idx);
         const match_id: i16 = @as(i16, @as(i8, @truncate(desc.sfx_id)));
 
-        // Check if same sfx_id already playing on any channel ($5827c..$582a8)
+        // Check if same sfx_id already playing on any channel (low byte match)
         for (&self.channels) |*ch| {
-            if (ch.duration != 0 and ch.sfx_id == match_id) {
+            const ch_id: i16 = @as(i16, @as(i8, @truncate(ch.sfx_id)));
+            if (ch.duration != 0 and ch_id == match_id) {
                 if ((desc.next_sfx & 0x8000) != 0) {
                     if ((desc.next_sfx & 0x4000) != 0) return;
                     ch.vol_fixed = desc.vol_fixed +% vol_offset;
                     return;
                 }
-                const old_wave_hi = ch.wave_off & 0x8000;
+                const same_wave = (ch.wave_off & 0x7FFF) == (desc.wave_off & 0x7FFF);
+                const old_wave_hi: u16 = if (same_wave) (ch.wave_off & 0x8000) else 0;
                 loadChannel(ch, desc, vol_offset);
                 ch.wave_off |= old_wave_hi;
                 return;
@@ -167,12 +169,13 @@ pub const AudioEngine = struct {
                     const nxt = ch.next_sfx & 0x00FF;
                     if (nxt != 0 and nxt < 56) {
                         const nd = readSfx(nxt);
+                        const same_wave = (ch.wave_off & 0x7FFF) == (nd.wave_off & 0x7FFF);
                         ch.duration = nd.duration;
                         ch.sfx_id = nd.sfx_id;
                         ch.priority = nd.priority;
                         ch.next_sfx = nd.next_sfx;
                         ch.vol_delta = nd.vol_delta;
-                        ch.wave_off = nd.wave_off | 0x8000;
+                        ch.wave_off = if (same_wave) (nd.wave_off | 0x8000) else (nd.wave_off & 0x7FFF);
                         ch.per_fixed = nd.per_fixed;
                         ch.per_delta = nd.per_delta;
                         continue;
