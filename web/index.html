@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#040714" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Virus (Zarch)" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="180x180" href="apple-touch-icon.png" />
+  <title>Virus (Zarch) — 2026 HD WebGL2</title>
+  <meta name="description" content="Playable 2026 HD WebGL2 & WebAudio browser remaster of David Braben's 1988 Amiga classic Virus (Zarch), with live Classic 1988 toggle." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://aivastus.github.io/zarch/" />
+  <meta property="og:title" content="Virus (Zarch) — 2026 HD WebGL2" />
+  <meta property="og:description" content="High-polygon PBR WebGL2 & 4-channel PAL Paula WebAudio port of David Braben's 1988 Amiga classic Virus (Zarch)." />
+  <meta property="og:image" content="https://aivastus.github.io/zarch/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Virus (Zarch) — 2026 HD WebGL2" />
+  <meta name="twitter:image" content="https://aivastus.github.io/zarch/og-image.png" />
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: #040714;
+      font-family: "Avenir Next", "Segoe UI", system-ui, -apple-system, sans-serif;
+      color: #eef4ff;
+    }
+    #glcanvas {
+      display: block; width: 100vw; height: 100vh;
+      touch-action: none; cursor: crosshair;
+    }
+    #loading {
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      font-size: 16px; letter-spacing: 0.08em; color: #8ad0ff; background: #040714;
+      z-index: 20;
+    }
+    #toolbar {
+      position: fixed; right: 14px; bottom: 14px; z-index: 10;
+      display: flex; gap: 6px; padding: 6px 8px;
+      background: rgba(6, 12, 28, 0.72);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 10px;
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      transition: opacity 0.2s ease;
+    }
+    #toolbar.hidden { opacity: 0; pointer-events: none; }
+    #toolbar button {
+      appearance: none; border: 1px solid rgba(148, 197, 255, 0.25);
+      background: rgba(18, 32, 62, 0.8); color: #e6f2ff;
+      font: 600 12px/1 "Avenir Next", system-ui, sans-serif;
+      padding: 6px 10px; border-radius: 6px; cursor: pointer;
+      letter-spacing: 0.03em;
+    }
+    #toolbar button:hover {
+      background: rgba(34, 68, 126, 0.9);
+      border-color: rgba(56, 189, 248, 0.7);
+    }
+    #help-modal {
+      position: fixed; inset: 0; z-index: 30;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(2, 6, 16, 0.76);
+      backdrop-filter: blur(6px);
+    }
+    #help-modal[hidden] { display: none; }
+    .help-card {
+      width: min(460px, 92vw); padding: 20px 24px;
+      background: rgba(8, 16, 36, 0.96);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 12px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+    }
+    .help-card h2 { margin: 0 0 12px; font-size: 18px; color: #7dd3fc; letter-spacing: 0.04em; }
+    .help-card ul { list-style: none; padding: 0; margin: 0 0 16px; font-size: 13px; line-height: 1.75; }
+    .help-card kbd {
+      display: inline-block; padding: 1px 6px; margin-right: 4px;
+      background: rgba(56, 189, 248, 0.16); border: 1px solid rgba(56, 189, 248, 0.4);
+      border-radius: 4px; font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: #bae6fd;
+    }
+    .help-card .close-btn {
+      width: 100%; padding: 8px; border: 0; border-radius: 7px;
+      background: #0284c7; color: #fff; font-weight: 700; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="glcanvas"></canvas>
+  <div id="loading">LOADING VIRUS (ZARCH) WEBGL2...</div>
+  <div id="toolbar">
+    <button id="btn-hd" title="Toggle 2026 HD / 1988 Classic (H)">2026 HD</button>
+    <button id="btn-demo" title="Toggle Demo Autopilot (D)">Demo</button>
+    <button id="btn-audio" title="Mute / Unmute Paula Audio (S)">Audio: ON</button>
+    <button id="btn-fs" title="Toggle Fullscreen (F)">Fullscreen</button>
+    <button id="btn-help" title="Controls">?</button>
+  </div>
+  <div id="help-modal" hidden>
+    <div class="help-card">
+      <h2>Virus (Zarch, 1988) — Controls</h2>
+      <ul>
+        <li><kbd>Mouse</kbd> Click canvas to lock mouse &amp; steer pitch/yaw (<kbd>Esc</kbd> or <kbd>Tab</kbd> releases)</li>
+        <li><kbd>Left Click</kbd> / <kbd>Shift</kbd> / <kbd>/</kbd> Thruster (land gently on the "H" pad to refuel)</li>
+        <li><kbd>Right Click</kbd> / <kbd>Ctrl</kbd> / <kbd>X</kbd> Autocannon</li>
+        <li><kbd>M</kbd> / <kbd>Middle Click</kbd> / <kbd>Enter</kbd> Homing Missile</li>
+        <li><kbd>K</kbd> Keyboard flight (<kbd>A</kbd>/<kbd>Z</kbd> or <kbd>↑</kbd>/<kbd>↓</kbd> pitch, <kbd>,</kbd>/<kbd>.</kbd> or <kbd>←</kbd>/<kbd>→</kbd> yaw)</li>
+        <li><kbd>H</kbd> Toggle <strong>2026 HD Metal/WebGL2</strong> ↔ <strong>1988 Classic</strong></li>
+        <li><kbd>D</kbd> Demo Autopilot · <kbd>P</kbd> Pause · <kbd>S</kbd> Audio · <kbd>F</kbd> Fullscreen</li>
+      </ul>
+      <button class="close-btn" id="btn-close-help">Back to Flight</button>
+    </div>
+  </div>
+  <!-- BUNDLE_SCRIPT -->
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

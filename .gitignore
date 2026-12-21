@@ -13,6 +13,7 @@ zig-pkg/
 macos/.build/
 macos/build/
 *.app/
+web/dist/
 
 # OS & Python artifacts
 .DS_Store

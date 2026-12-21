@@ -2,9 +2,10 @@
 
 A faithful, clean-room reverse-engineering of **David Braben's 1988 Amiga OCS classic *Virus*** (the Amiga port of *Zarch*, assembled 20/8/88 from `AmVir9`), driven directly by original assets deterministically extracted from `Virus.adf` (all 43 3D models, 9 raw 8-bit PCM Paula waveforms, 56 SFX descriptors, 18 palettes, 108 proportional font glyphs, 320×200 title screen, 16 attack waves, and fixed-point math LUTs).
 
-Two native macOS implementations are included:
+Two native macOS implementations and a WebGL2 browser port are included:
 1. **Native Swift + Metal 3D macOS App (`macos/` → `Virus.app`)** — Hardware-accelerated `MTKView` with 4× MSAA, `depth32Float` Z-buffer, Zarch-inspired directional 3D lighting, atmospheric fog over an extended 36×36 GPU horizon (toggleable to classic 10×10), 60/120 Hz interpolated rendering over the 25 Hz Amiga simulation, and real-time `AVAudioEngine` 4-channel PAL Paula audio.
-2. **Native Zig + SDL3 Software Port (`src/`)** — Exact 320×200 indexed Amiga painter's-algorithm software rasterizer with integer fixed-point math.
+2. **2026 HD WebGL2 Browser Port (`web/` → `aivastus.github.io/zarch`)** — Zero-dependency pure JavaScript + WebGL2 (GLSL 300 es) + WebAudio 4-channel Paula port matching the 2026 HD Metal renderer (live `H` toggle to Classic 1988, Pointer Lock mouse flight, keyboard & touch controls).
+3. **Native Zig + SDL3 Software Port (`src/`)** — Exact 320×200 indexed Amiga painter's-algorithm software rasterizer with integer fixed-point math.
 
 See [docs/REVERSE_ENGINEERING.md](docs/REVERSE_ENGINEERING.md) for the complete 68000 binary unpacking & subsystem reverse-engineering map.
 
@@ -33,6 +34,13 @@ open macos/build/Virus.app
   macos/build/Virus.app/Contents/MacOS/Virus --headless-png work/hd_demo.png --demo --frames 300
   macos/build/Virus.app/Contents/MacOS/Virus --headless-png work/classic_demo.png --demo --frames 300 --classic
   ```
+
+## Quick Start — 2026 HD WebGL2 Browser Bundle (`aivastus.github.io/zarch`)
+
+```bash
+# Build single-file WebGL2 + WebAudio bundle (web/dist/zarch.js, ~238 KB with gzipped assets)
+python3 tools/build_web_bundle.py --deploy ../aivastus.github.io/zarch
+```
 
 ## Quick Start — Native Zig + SDL3 Port
 
