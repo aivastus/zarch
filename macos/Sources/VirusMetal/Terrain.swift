@@ -78,6 +78,36 @@ final class VirusTerrain {
         }
     }
 
+    /// Unclamped 8-wave Fourier height including true underwater seafloor bathymetry (for Beer-Lambert optical water).
+    func sampleBathymetry(_ wx: UInt16, _ wz: UInt16) -> Float {
+        let lim = padLimit
+        if wx < lim && wz < lim { return Float(Self.launchpadY) }
+        let x = wx, z = wz
+        let x2 = x &<< 1, z2 = z &<< 1
+        let x4 = x2 &<< 1, z4 = z2 &<< 1
+        var sum: Int32 = 0
+        sum += Int32(sin16(x &- z2, assets))
+        sum += Int32(sin16(x2 &+ z &+ x, assets))
+        sum += Int32(sin16(z2 &- x2 &+ z, assets))
+        sum += Int32(sin16(x4 &- z4 &- z, assets) >> 1)
+        sum += Int32(sin16(z2 &- x4 &- x, assets) >> 1)
+        sum += Int32(sin16(x4 &+ x2 &+ z4 &+ z, assets) >> 1)
+        let x11 = (x4 &<< 1) &+ x &+ x2
+        sum += Int32(sin16(x11 &- z4 &- z2 &- z, assets) >> 2)
+        sum += Int32(sin16((z4 &<< 1) &+ x11 &+ z2 &+ z, assets) >> 2)
+        let sum16 = Int16(truncatingIfNeeded: sum)
+        let h: Int16
+        switch worldId {
+        case 0: h = (0 &- (sum16 >> 7)) &+ 0x0520
+        case 1: h = (sum16 >> 6) &+ 0x0700
+        default:
+            var v = 0 &- (sum16 >> 6)
+            if v >= 0 { v = 0 &- v }
+            h = v &+ 0x0600
+        }
+        return Float(h)
+    }
+
     func sampleCached(_ wx: UInt16, _ wz: UInt16) -> TerrainSample {
         let lim = padLimit
         if wx < lim && wz < lim {
