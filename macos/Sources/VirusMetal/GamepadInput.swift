@@ -229,13 +229,13 @@ final class GamepadManager {
         }
 
         // PS5 DualSense button mapping:
-        //   R2 / L2 / Cross (buttonA): Thruster
-        //   R1 / Square (buttonX) / Circle (buttonB): Autocannon
-        //   L1 / Triangle (buttonY): Homing Missile
-        let thrust = gp.rightTrigger.value > 0.15 || gp.leftTrigger.value > 0.15 || gp.buttonA.isPressed
-        let fire = gp.rightShoulder.isPressed || gp.buttonX.isPressed || gp.buttonB.isPressed
-        let missile = gp.leftShoulder.isPressed || gp.buttonY.isPressed
-        let confirm = gp.buttonA.isPressed || gp.rightTrigger.value > 0.45
+        //   R1 / L1 / Cross (buttonA): Fly / Thruster
+        //   R2 / Square (buttonX): Fire (Autocannon)
+        //   L2 / Circle (buttonB) / Triangle (buttonY): Homing Missile
+        let thrust = gp.rightShoulder.isPressed || gp.leftShoulder.isPressed || gp.buttonA.isPressed
+        let fire = gp.rightTrigger.value > 0.15 || gp.buttonX.isPressed
+        let missile = gp.leftTrigger.value > 0.15 || gp.buttonB.isPressed || gp.buttonY.isPressed
+        let confirm = gp.buttonA.isPressed || gp.rightShoulder.isPressed || gp.leftShoulder.isPressed || gp.rightTrigger.value > 0.45
 
         if hasStick || thrust || fire || missile || pauseNow || hdNow || demoNow {
             activeForFlight = true

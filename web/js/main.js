@@ -237,9 +237,13 @@ async function boot() {
         return { active: false };
       }
 
-      const rawX = gp.axes[0] || 0;
-      const rawY = -(gp.axes[1] || 0); // +up matches macOS GamepadInput
-      const mag = Math.hypot(rawX, rawY);
+      // Use whichever stick has larger deflection (left or right stick)
+      const lx = gp.axes[0] || 0, ly = -(gp.axes[1] || 0);
+      const rx = gp.axes[2] || 0, ry = -(gp.axes[3] || 0);
+      const lMag = Math.hypot(lx, ly), rMag = Math.hypot(rx, ry);
+      const rawX = lMag >= rMag ? lx : rx;
+      const rawY = lMag >= rMag ? ly : ry;
+      const mag = Math.max(lMag, rMag);
       const dz = 0.13;
       let tx = 0, ty = 0;
       if (mag > dz) {
@@ -250,13 +254,17 @@ async function boot() {
       gpSmoothX += (tx - gpSmoothX) * 0.55;
       gpSmoothY += (ty - gpSmoothY) * 0.55;
 
-      const btn = (i) => !!(gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > 0.20));
-      const thrust = btn(7) || btn(0); // R2 or Cross/A
-      const fire = btn(6) || btn(2);   // L2 or Square/X
-      const missile = btn(5) || btn(1); // R1 or Circle/B
+      const btn = (i) => !!(gp.buttons[i] && (gp.buttons[i].pressed || gp.buttons[i].value > 0.18));
+      // PS5 DualSense / standard gamepad mapping:
+      //   R1 (5) / L1 (4) / Cross (0): Fly / Thruster
+      //   R2 (7) / Square (2): Fire (Autocannon)
+      //   L2 (6) / Circle (1) / Triangle (3): Homing Missile
+      const thrust = btn(5) || btn(4) || btn(0);
+      const fire = btn(7) || btn(2);
+      const missile = btn(6) || btn(1) || btn(3);
       const pauseNow = btn(9);         // Options/Start
       const cheatNow = btn(15);        // D-pad Right
-      const startNow = btn(0) || btn(9);
+      const startNow = btn(0) || btn(5) || btn(4) || btn(9);
 
       if (pauseNow && !gpPrevPause && game.mode === GameMode.playing) {
         game.paused = !game.paused;
