@@ -67,6 +67,10 @@ enum HdGeometryBuilder {
             verts.append(p10); verts.append(p11); verts.append(p01)
         }
 
+        // Ultra-fine foreground core (6x6 per tile = 72 tris/tile) for silky lakes & riverbanks
+        let ultraX0 = -9, ultraX1 = 9
+        let ultraZ0 = -9, ultraZ1 = 13
+
         // Inner high-detail zone (4x4 per tile): dx in -15..<15, dz in -13..<18
         let inX0 = -15, inX1 = 15
         let inZ0 = -13, inZ1 = 18
@@ -81,9 +85,10 @@ enum HdGeometryBuilder {
 
         for dz in farZ0..<farZ1 {
             for dx in farX0..<farX1 {
+                let inUltra = (dx >= ultraX0 && dx < ultraX1 && dz >= ultraZ0 && dz < ultraZ1)
                 let inInner = (dx >= inX0 && dx < inX1 && dz >= inZ0 && dz < inZ1)
                 let inMid = (dx >= midX0 && dx < midX1 && dz >= midZ0 && dz < midZ1)
-                let div: Int = inInner ? 4 : (inMid ? 2 : 1)
+                let div: Int = inUltra ? 6 : (inInner ? 4 : (inMid ? 2 : 1))
                 let step = 1.0 / Float(div)
                 let bx = Float(dx)
                 let bz = Float(dz)
@@ -412,9 +417,9 @@ enum HdGeometryBuilder {
 
         // ---- 1. LAYERED WIND-SWAYING CONIFERS / PINES (24, 26, infected 40, 41) ----
         func buildConifer(height: Float, maxR: Float, baseCol: SIMD3<Float>, tipCol: SIMD3<Float>, trunkCol: SIMD3<Float>, infected: Bool) {
-            // Tapered textured bark trunk
-            pushFrustum(yBot: 0, yTop: -height * 0.36, rBot: maxR * 0.22, rTop: maxR * 0.11, sides: 8,
-                        colBot: trunkCol * 0.72, colTop: trunkCol, aoBot: 0.58, aoTop: 0.82,
+            // Tapered textured bark trunk (extended down to y = +44 underground so hillside trees never float!)
+            pushFrustum(yBot: 44, yTop: -height * 0.36, rBot: maxR * 0.24, rTop: maxR * 0.11, sides: 8,
+                        colBot: trunkCol * 0.65, colTop: trunkCol, aoBot: 0.52, aoTop: 0.82,
                         wBot: 0.0, wTop: 0.12, met: 0.02, rough: 0.88)
 
             // 5 overlapping scalloped 10-sided evergreen branch whorls tapering to crown tip
@@ -471,6 +476,10 @@ enum HdGeometryBuilder {
             let leanZ: Float = height * 0.04
             var crownCenter = SIMD2<Float>(0, 0)
 
+            // Underground root anchor so hillside palms never hover above steep slopes
+            pushFrustum(yBot: 48, yTop: 0, rBot: 29.0, rTop: 26.0, sides: 7,
+                        colBot: trunkCol * 0.65, colTop: trunkCol * 0.85,
+                        aoBot: 0.52, aoTop: 0.62, wBot: 0.0, wTop: 0.0, met: 0.02, rough: 0.88)
             for s in 0..<segs {
                 let f0 = Float(s) / Float(segs)
                 let f1 = Float(s + 1) / Float(segs)
@@ -576,8 +585,8 @@ enum HdGeometryBuilder {
             let ridgeCol = SIMD3<Float>(0.48, 0.14, 0.12)
             let winGlow  = SIMD3<Float>(1.00, 0.76, 0.32) // Warm twilight interior window glow!
 
-            // Stone foundation plinth
-            pushBox(x0: -halfW - 10, x1: halfW + 10, y0: -22, y1: 0, z0: -halfD - 10, z1: halfD + 10, col: stoneCol, ao: 0.68, met: 0.05, rough: 0.85)
+            // Deep anchored stone foundation plinth (extends to y = +115 underground so cliffside cottages NEVER float!)
+            pushBox(x0: -halfW - 10, x1: halfW + 10, y0: -22, y1: 115, z0: -halfD - 10, z1: halfD + 10, col: stoneCol, ao: 0.68, met: 0.05, rough: 0.85)
             // Main plastered walls
             pushBox(x0: -halfW, x1: halfW, y0: -wallH, y1: -22, z0: -halfD, z1: halfD, col: wallCol, ao: 0.88, met: 0.04, rough: 0.74)
 
@@ -632,8 +641,8 @@ enum HdGeometryBuilder {
             let pillarCol = SIMD3<Float>(0.90, 0.88, 0.82)
             let goldCol = SIMD3<Float>(0.92, 0.76, 0.18)
             let orangeCol = SIMD3<Float>(0.84, 0.30, 0.12)
-            // Raised octagonal stone deck
-            pushFrustum(yBot: 0, yTop: -24, rBot: 126, rTop: 118, sides: 8, colBot: stoneCol * 0.78, colTop: stoneCol, aoBot: 0.68, aoTop: 0.90, met: 0.05, rough: 0.80, capTop: true)
+            // Raised octagonal stone deck with deep buried foundation skirt (anchors solidly on cliff edges!)
+            pushFrustum(yBot: 115, yTop: -24, rBot: 132, rTop: 118, sides: 8, colBot: stoneCol * 0.62, colTop: stoneCol, aoBot: 0.54, aoTop: 0.90, met: 0.05, rough: 0.80, capTop: true)
             // 6 slender columns
             for i in 0..<6 {
                 let a = Float(i) * (2.0 * Float.pi / 6.0)
@@ -710,7 +719,7 @@ enum HdGeometryBuilder {
             let tealDark = SIMD3<Float>(0.02, 0.44, 0.52)
             let tealBright = SIMD3<Float>(0.08, 0.72, 0.80)
             let steel = SIMD3<Float>(0.36, 0.40, 0.46)
-            pushFrustum(yBot: 0, yTop: -28, rBot: 94, rTop: 80, sides: 8, colBot: steel * 0.75, colTop: steel, aoBot: 0.62, aoTop: 0.82, met: 0.72, rough: 0.36, capTop: true)
+            pushFrustum(yBot: 96, yTop: -28, rBot: 102, rTop: 80, sides: 8, colBot: steel * 0.60, colTop: steel, aoBot: 0.52, aoTop: 0.82, met: 0.72, rough: 0.36, capTop: true)
             pushFrustum(yBot: -28, yTop: -190, rBot: 72, rTop: 46, sides: 8, colBot: tealDark, colTop: tealBright, aoBot: 0.74, aoTop: 0.90, met: 0.66, rough: 0.28)
             pushFrustum(yBot: -186, yTop: -206, rBot: 54, rTop: 54, sides: 8, colBot: steel, colTop: steel * 1.1, aoBot: 0.84, aoTop: 0.92, met: 0.80, rough: 0.26, capTop: true)
             pushFrustum(yBot: -206, yTop: -358, rBot: 42, rTop: 24, sides: 8, colBot: tealDark * 1.1, colTop: tealBright, aoBot: 0.84, aoTop: 0.96, met: 0.70, rough: 0.26, capTop: true)
@@ -774,8 +783,11 @@ enum HdGeometryBuilder {
     }
 }
 
-/// High-DPI anti-aliased Retina typography atlas generated via CoreGraphics / CoreText.
-/// Replaces blocky 8x9 Amiga bitmap glyphs in 2026 HD Mode while keeping exact layout metrics.
+/// High-DPI 2026 Virus-Authentic Chamfered Vector Font Atlas reconstructed directly from
+/// David Braben's original 1988 `assets/font.bin` bitmap glyphs!
+/// Uses edge-directed 45° diagonal bridging + crisp outer bevel chamfers + subtle vertical
+/// chrome gradient & drop shadow so every glyph is razor-sharp at Retina DPI while staying
+/// 100% unmistakably *Virus* (zero generic rounded website typography).
 final class RetinaFontAtlas {
     struct GlyphInfo {
         let u0: Float, v0: Float, u1: Float, v1: Float
@@ -789,72 +801,155 @@ final class RetinaFontAtlas {
     let cols: Int = 16
     let rows: Int = 6
 
-    init(device: MTLDevice) {
+    init(device: MTLDevice, assets: VirusAssets) {
         let cw = 64, ch = 64, cCols = 16, cRows = 6
         let texW = cCols * cw // 1024
         let texH = cRows * ch // 384
 
         var pixels = [UInt8](repeating: 0, count: texW * texH * 4)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-
         var infos: [GlyphInfo] = []
         infos.reserveCapacity(96)
 
-        pixels.withUnsafeMutableBytes { raw in
-            guard let ctx = CGContext(
-                data: raw.baseAddress,
-                width: texW,
-                height: texH,
-                bitsPerComponent: 8,
-                bytesPerRow: texW * 4,
-                space: colorSpace,
-                bitmapInfo: bitmapInfo
-            ) else { return }
+        // Helper: sample original 8x9 Virus glyph pixel safely
+        func bit(_ glyphIdx: Int, _ x: Int, _ y: Int) -> Bool {
+            if x < 0 || x >= 8 || y < 0 || y >= 9 { return false }
+            let rowByte = assets.font[glyphIdx * 10 + y]
+            return (rowByte & (0x80 >> x)) != 0
+        }
 
-            ctx.setAllowsAntialiasing(true)
-            ctx.setShouldAntialias(true)
-            ctx.setAllowsFontSmoothing(true)
-            ctx.setShouldSmoothFonts(true)
+        // Edge-directed sub-pixel coverage for a glyph at fractional 8x9 coordinates (gx, gy):
+        // - Keeps square architectural shoulders sharp (authentic 1988 Virus look!)
+        // - Smoothly bridges diagonal staircases (V, W, R, A, K, X, Z, /, \) with clean 45° vector slopes
+        // - Adds subtle 45° chamfer on exposed convex outer corners for sculpted sci-fi hardware crispness
+        func sampleGlyphCoverage(_ glyphIdx: Int, _ gx: Float, _ gy: Float) -> Float {
+            let ix = Int(floor(gx))
+            let iy = Int(floor(gy))
+            let fx = gx - Float(ix) // 0..1 within pixel
+            let fy = gy - Float(iy)
 
-            // Sleek geometric bold sci-fi HUD font
-            let font = CTFontCreateWithName("AvenirNext-Heavy" as CFString, 42.0, nil)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: CGColor(red: 1, green: 1, blue: 1, alpha: 1),
-            ]
-            let shadowAttrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: CGColor(red: 0, green: 0, blue: 0, alpha: 0.85),
-            ]
+            let c = bit(glyphIdx, ix, iy)
+            let n = bit(glyphIdx, ix, iy - 1)
+            let s = bit(glyphIdx, ix, iy + 1)
+            let w = bit(glyphIdx, ix - 1, iy)
+            let e = bit(glyphIdx, ix + 1, iy)
+            let nw = bit(glyphIdx, ix - 1, iy - 1)
+            let ne = bit(glyphIdx, ix + 1, iy - 1)
+            let sw = bit(glyphIdx, ix - 1, iy + 1)
+            let se = bit(glyphIdx, ix + 1, iy + 1)
 
-            for idx in 0..<96 {
-                let chScalar = Character(UnicodeScalar(32 + idx)!)
-                let str = String(chScalar)
-                let col = idx % cCols
-                let row = idx / cCols
-                let x = CGFloat(col * cw)
-                // CoreGraphics origin is bottom-left; flip row so row 0 is at top of Metal texture
-                let yBottom = CGFloat((cRows - 1 - row) * ch)
-
-                let line = CTLineCreateWithAttributedString(NSAttributedString(string: str, attributes: attrs))
-                let sLine = CTLineCreateWithAttributedString(NSAttributedString(string: str, attributes: shadowAttrs))
-                let width = Float(CTLineGetTypographicBounds(line, nil, nil, nil))
-
-                // Subtle crisp drop shadow for legibility over bright sky/terrain
-                ctx.textPosition = CGPoint(x: x + 6.0, y: yBottom + 12.0)
-                CTLineDraw(sLine, ctx)
-
-                ctx.textPosition = CGPoint(x: x + 4.0, y: yBottom + 14.0)
-                CTLineDraw(line, ctx)
-
-                let u0 = Float(col * cw) / Float(texW)
-                let v0 = Float(row * ch) / Float(texH)
-                let u1 = Float((col + 1) * cw) / Float(texW)
-                let v1 = Float((row + 1) * ch) / Float(texH)
-                let adv = max(0.32, min(0.95, (width + 4.0) / Float(cw)))
-                infos.append(GlyphInfo(u0: u0, v0: v0, u1: u1, v1: v1, advanceNorm: adv))
+            if c {
+                // Inside solid pixel: apply subtle 45° corner chamfer ONLY on exposed convex outer corners
+                // that are NOT bridging a diagonal stroke
+                let chSize: Float = 0.22
+                var cov: Float = 1.0
+                if !n && !w && !nw {
+                    cov = min(cov, clamp((fx + fy - chSize) * 4.5, 0.0, 1.0))
+                }
+                if !n && !e && !ne {
+                    cov = min(cov, clamp(((1.0 - fx) + fy - chSize) * 4.5, 0.0, 1.0))
+                }
+                if !s && !w && !sw {
+                    cov = min(cov, clamp((fx + (1.0 - fy) - chSize) * 4.5, 0.0, 1.0))
+                }
+                if !s && !e && !se {
+                    cov = min(cov, clamp(((1.0 - fx) + (1.0 - fy) - chSize) * 4.5, 0.0, 1.0))
+                }
+                return cov
+            } else {
+                // Empty pixel: fill 45° diagonal bevel bridges where two orthogonal neighbors are solid
+                // (e.g. diagonal legs of V, W, R, A, X, Z, K) while preserving crisp L-joints!
+                var cov: Float = 0.0
+                // Top-left bridge: N & W solid, and diagonal continuation (not an enclosed box corner)
+                if n && w && (!se || (nw && !e && !s)) {
+                    let d = 0.56 - (fx + fy)
+                    cov = max(cov, clamp(d * 5.0, 0.0, 1.0))
+                }
+                // Top-right bridge: N & E solid
+                if n && e && (!sw || (ne && !w && !s)) {
+                    let d = 0.56 - ((1.0 - fx) + fy)
+                    cov = max(cov, clamp(d * 5.0, 0.0, 1.0))
+                }
+                // Bottom-left bridge: S & W solid
+                if s && w && (!ne || (sw && !e && !n)) {
+                    let d = 0.56 - (fx + (1.0 - fy))
+                    cov = max(cov, clamp(d * 5.0, 0.0, 1.0))
+                }
+                // Bottom-right bridge: S & E solid
+                if s && e && (!nw || (se && !w && !n)) {
+                    let d = 0.56 - ((1.0 - fx) + (1.0 - fy))
+                    cov = max(cov, clamp(d * 5.0, 0.0, 1.0))
+                }
+                return cov
             }
+        }
+
+        @inline(__always)
+        func clamp(_ v: Float, _ lo: Float, _ hi: Float) -> Float {
+            min(hi, max(lo, v))
+        }
+
+        // Supersample 3x3 per texel for ultra-crisp anti-aliased Retina edges!
+        let ssOffsets: [(Float, Float)] = [
+            (-0.33, -0.33), (0.0, -0.33), (0.33, -0.33),
+            (-0.33,  0.00), (0.0,  0.00), (0.33,  0.00),
+            (-0.33,  0.33), (0.0,  0.33), (0.33,  0.33),
+        ]
+
+        for idx in 0..<96 {
+            let col = idx % cCols
+            let row = idx / cCols
+            let baseX = col * cw
+            let baseY = row * ch
+
+            // Find horizontal ink bounds to pack cleanly while preserving Virus's iconic wide proportions
+            let rawAdv = assets.font[idx * 10 + 9]
+            let advPx: Float = (idx == 0) ? 4.4 : Float(rawAdv > 0 ? rawAdv : 6)
+            // Scale 8x9 original grid into 64x64 cell with crisp padding for shadow
+            let scaleX: Float = 6.2
+            let scaleY: Float = 6.0
+            let padX: Float = 3.0
+            let padY: Float = 6.0
+
+            for py in 0..<ch {
+                for px in 0..<cw {
+                    var fgAcc: Float = 0.0
+                    var shAcc: Float = 0.0
+                    for (ox, oy) in ssOffsets {
+                        let gx = (Float(px) + ox - padX) / scaleX
+                        let gy = (Float(py) + oy - padY) / scaleY
+                        fgAcc += sampleGlyphCoverage(idx, gx, gy)
+                        // Sharp 1988 Amiga drop-shadow offset down-right
+                        let sgx = (Float(px) + ox - padX - 2.6) / scaleX
+                        let sgy = (Float(py) + oy - padY - 2.8) / scaleY
+                        shAcc += sampleGlyphCoverage(idx, sgx, sgy)
+                    }
+                    let fg = fgAcc / 9.0
+                    let sh = (shAcc / 9.0) * 0.85
+
+                    // Subtle metallic vertical chrome sheen (bright crisp top -> slightly richer bottom)
+                    let yNorm = clamp((Float(py) - padY) / (7.0 * scaleY), 0.0, 1.0)
+                    let bevelShade: Float = 1.0 - 0.16 * yNorm
+
+                    // Composite white-beveled glyph over dark shadow (premultiplied-compatible straight RGBA)
+                    let outAlpha = clamp(fg + sh * (1.0 - fg), 0.0, 1.0)
+                    let outLum: Float = outAlpha > 0.001 ? clamp((fg * bevelShade) / outAlpha, 0.0, 1.0) : 0.0
+
+                    let pIdx = ((baseY + py) * texW + (baseX + px)) * 4
+                    let cByte = UInt8(outLum * 255.0)
+                    let aByte = UInt8(outAlpha * 255.0)
+                    pixels[pIdx + 0] = cByte
+                    pixels[pIdx + 1] = cByte
+                    pixels[pIdx + 2] = cByte
+                    pixels[pIdx + 3] = aByte
+                }
+            }
+
+            let u0 = Float(baseX) / Float(texW)
+            let v0 = Float(baseY) / Float(texH)
+            let u1 = Float(baseX + cw) / Float(texW)
+            let v1 = Float(baseY + ch) / Float(texH)
+            let advNorm = clamp((advPx * scaleX + 3.5) / Float(cw), 0.34, 0.96)
+            infos.append(GlyphInfo(u0: u0, v0: v0, u1: u1, v1: v1, advanceNorm: advNorm))
         }
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: texW, height: texH, mipmapped: false)

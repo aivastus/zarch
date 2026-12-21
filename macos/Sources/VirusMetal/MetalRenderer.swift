@@ -348,13 +348,16 @@ fragment float4 fragment_sky_hd(OutSky in [[stage_in]],
 // 2. 2026 HD High-Polygon Catmull-Rom GPU Terrain + Animated PBR Water & Virus Veins
 // ============================================================================
 
-inline float catmullRom(float p0, float p1, float p2, float p3, float t) {
+// Uniform C2 Cubic B-Spline (strictly convex-hull weights -> ZERO Catmull-Rom overshoot, ZERO floating sand dots, naturally rounded lakes!)
+inline float cubicBSpline(float p0, float p1, float p2, float p3, float t) {
     float t2 = t * t;
     float t3 = t2 * t;
-    return 0.5 * ((2.0 * p1) +
-                  (-p0 + p2) * t +
-                  (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
-                  (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+    float omt = 1.0 - t;
+    float w0 = (omt * omt * omt) * (1.0 / 6.0);
+    float w1 = (3.0 * t3 - 6.0 * t2 + 4.0) * (1.0 / 6.0);
+    float w2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * (1.0 / 6.0);
+    float w3 = t3 * (1.0 / 6.0);
+    return p0 * w0 + p1 * w1 + p2 * w2 + p3 * w3;
 }
 
 inline float2 sampleHeightPairRaw(texture2d<float> hTex, int tx, int tz) {
@@ -375,23 +378,61 @@ inline float2 sampleHeightBicubicPair(texture2d<float> hTex, float tileX, float 
     float fx = tileX - float(ix);
     float fz = tileZ - float(iz);
 
-    float rowH[4];
     float rowB[4];
     for (int j = -1; j <= 2; j++) {
-        float2 c0 = sampleHeightPairRaw(hTex, ix - 1, iz + j);
-        float2 c1 = sampleHeightPairRaw(hTex, ix + 0, iz + j);
-        float2 c2 = sampleHeightPairRaw(hTex, ix + 1, iz + j);
-        float2 c3 = sampleHeightPairRaw(hTex, ix + 2, iz + j);
-        rowH[j + 1] = catmullRom(c0.x, c1.x, c2.x, c3.x, fx);
-        rowB[j + 1] = catmullRom(c0.y, c1.y, c2.y, c3.y, fx);
+        float b0 = sampleHeightPairRaw(hTex, ix - 1, iz + j).y;
+        float b1 = sampleHeightPairRaw(hTex, ix + 0, iz + j).y;
+        float b2 = sampleHeightPairRaw(hTex, ix + 1, iz + j).y;
+        float b3 = sampleHeightPairRaw(hTex, ix + 2, iz + j).y;
+        rowB[j + 1] = cubicBSpline(b0, b1, b2, b3, fx);
     }
-    float h = min(catmullRom(rowH[0], rowH[1], rowH[2], rowH[3], fz), 1376.0);
-    float bathy = catmullRom(rowB[0], rowB[1], rowB[2], rowB[3], fz);
+    float bathy = cubicBSpline(rowB[0], rowB[1], rowB[2], rowB[3], fz);
+    // Clamp AFTER smooth C2 B-spline interpolation -> razor-clean shorelines with ZERO overshoot!
+    float h = min(bathy, 1376.0);
     return float2(h, bathy);
 }
 
 inline float sampleHeightBicubic(texture2d<float> hTex, float tileX, float tileZ, float padLimit) {
     return sampleHeightBicubicPair(hTex, tileX, tileZ, padLimit).x;
+}
+
+// 7-Octave Directional Gerstner/Trochoidal Wave Spectrum with Analytical Derivatives (GTA VI-grade crisp ripples!)
+// Returns float4(dxSlope, dzSlope, waveHeight, foamCrest)
+inline float4 evaluateOceanWaves(float2 worldXZ, float t, float depthDamp) {
+    // 7 non-harmonic directions & wavelengths so water never tiles visibly
+    const float2 dirs[7] = {
+        float2( 0.86,  0.51),
+        float2(-0.62,  0.78),
+        float2( 0.24, -0.97),
+        float2(-0.92, -0.39),
+        float2( 0.71, -0.70),
+        float2(-0.35,  0.94),
+        float2( 0.96, -0.28)
+    };
+    const float freqs[7]  = { 0.0115, 0.0175, 0.0290, 0.0480, 0.0820, 0.1420, 0.2450 };
+    const float amps[7]   = { 3.60,   2.40,   1.35,   0.72,   0.38,   0.20,   0.11   };
+    const float speeds[7] = { 2.05,   2.35,   2.80,   3.40,   4.10,   4.95,   5.80   };
+    const float steep[7]  = { 0.036,  0.032,  0.028,  0.026,  0.024,  0.022,  0.018  };
+
+    float h = 0.0;
+    float gx = 0.0;
+    float gz = 0.0;
+    float crest = 0.0;
+    for (int i = 0; i < 7; i++) {
+        float atten = (i < 3) ? depthDamp : mix(0.32, 1.0, depthDamp);
+        float ph = dot(worldXZ, dirs[i]) * freqs[i] + t * speeds[i];
+        // Slight wave sharpening (trochoidal peaks, wider troughs)
+        float s = sin(ph);
+        float c = cos(ph);
+        float sharp = 0.5 + 0.5 * s;
+        float wH = (s + 0.22 * (sharp * sharp - 0.35)) * amps[i] * atten;
+        float dPh = (c + 0.22 * sharp * c) * steep[i] * atten;
+        h += wH;
+        gx += dirs[i].x * dPh;
+        gz += dirs[i].y * dPh;
+        if (i < 4) crest += max(0.0, s) * atten * 0.28;
+    }
+    return float4(gx, gz, h, clamp(crest, 0.0, 1.0));
 }
 
 // Animated Cellular Voronoi Ridge Caustics (F2 - F1 thin luminous optical filaments!)
@@ -478,14 +519,12 @@ vertex OutTerrainHD vertex_terrain_hd(
 
     // Multi-directional Gerstner swell displacement (damped gently right at shoreline so beach meets seamlessly!)
     float finalH = h;
-    if (h >= 1374.5 && padMask < 0.5) {
+    if (hb.y > 1375.5 && padMask < 0.5) {
         float wx = tileX * 256.0;
         float wz = tileZ * 256.0;
-        float depthDamp = smoothstep(0.0, 28.0, waterDepth);
-        float w1 = sin(wx * 0.011 + wz * 0.004 + t * 2.1) * 4.2;
-        float w2 = sin(-wx * 0.007 + wz * 0.013 - t * 1.7) * 2.8;
-        float w3 = sin((wx + wz) * 0.021 - t * 3.1) * 1.4;
-        finalH += (w1 + w2 + w3) * depthDamp;
+        float depthDamp = smoothstep(0.0, 32.0, waterDepth);
+        float4 wv = evaluateOceanWaves(float2(wx, wz), t, depthDamp);
+        finalH = 1376.0 + wv.z;
     }
 
     float rx = v.tileOffset.x * 256.0 - fracX;
@@ -524,7 +563,8 @@ fragment float4 fragment_terrain_hd(
     constant Uniforms3D& u [[buffer(1)]],
     texture2d<float> metaTex [[texture(0)]],
     texture2d<float> padTex [[texture(1)]],
-    depth2d<float> shadowMap [[texture(2)]]
+    depth2d<float> shadowMap [[texture(2)]],
+    texture2d<float> heightTex [[texture(3)]]
 ) {
     constexpr sampler wrapLin(mag_filter::linear, min_filter::linear, address::repeat);
     constexpr sampler wrapNear(mag_filter::nearest, min_filter::nearest, address::repeat);
@@ -539,9 +579,18 @@ fragment float4 fragment_terrain_hd(
     float3 L = normalize(u.sunDir.xyz);
     float3 H = normalize(L + V);
 
-    float elev = 1376.0 - in.worldHeight; // >0 above sea, <=0 ocean
     float wx = in.worldTile.x * 256.0;
     float wz = in.worldTile.y * 256.0;
+
+    // Evaluate exact per-fragment C2 B-spline bathymetry + gentle organic coastal micro-contour
+    // -> eliminates ALL polygonal triangle edges & stair-steps along lakes and riverbanks!
+    bool isPad = (in.padMask > 0.5);
+    float padLimit = u.cameraInfo.y;
+    float2 hbFrag = isPad ? float2(1056.0, 1056.0) : sampleHeightBicubicPair(heightTex, in.worldTile.x, in.worldTile.y, padLimit);
+    float coastWarp = isPad ? 0.0 : (fbm2(in.worldTile * 2.6) - 0.5) * 9.0;
+    float exactBathy = hbFrag.y + coastWarp;
+    float elev = 1376.0 - min(exactBathy, 1376.0);
+    float fragDepth = max(0.0, exactBathy - 1376.0);
 
     float3 albedo = float3(0.25, 0.55, 0.18);
     float roughness = 0.72;
@@ -549,8 +598,7 @@ fragment float4 fragment_terrain_hd(
     float3 emissive = float3(0.0);
     float3 sunOnlyEmissive = float3(0.0);
 
-    bool isPad = (in.padMask > 0.5);
-    bool isWater = (!isPad && elev <= 1.2);
+    bool isWater = (!isPad && fragDepth > 0.05);
 
     if (isPad) {
         // High-res concrete launchpad with crisp "H" markings & micro-tarmac grain
@@ -566,104 +614,165 @@ fragment float4 fragment_terrain_hd(
         roughness = isPaint ? 0.38 : 0.62;
         metallic = isPaint ? 0.08 : 0.15;
     } else if (isWater) {
-        // SIGGRAPH #4: Beer-Lambert Optical Water + F2-F1 Voronoi Caustics + Gerstner Normals + Sky Reflections!
-        float depth = max(in.waterDepth, max(0.0, 1.2 - elev));
-        float2 wPos = float2(wx, wz) * 0.014;
-        float shoreBlend = smoothstep(0.0, 6.5, depth);
+        // GTA VI-Grade Optical Water: 7-Octave Analytical Waves, Snell Seafloor Refraction,
+        // Beer-Lambert Absorption, Backlit Emerald SSS, F2-F1 Chromatic Caustics & Bank-Occluded Twilight Reflections!
+        float depth = fragDepth;
+        float shoreBlend = smoothstep(0.0, 12.0, depth);
+        float depthDamp = smoothstep(0.0, 32.0, depth);
+        float distFade = exp(-length(in.camPos) * 0.00014);
 
-        // Multi-directional Gerstner + high-frequency capillary wave normals (calmer right at wet beach)
-        float p1 = wx * 0.013 + wz * 0.006 + t * 2.2;
-        float p2 = -wx * 0.009 + wz * 0.016 - t * 1.85;
-        float p3 = (wx - wz) * 0.025 + t * 2.9;
-        float r1 = noise2D(wPos * 2.2 + float2(t * 0.55, -t * 0.42));
-        float r2 = noise2D(wPos * 5.4 + float2(-t * 0.88, t * 0.72));
-        float waveScale = mix(0.28, 1.0, shoreBlend);
-        float gx = (cos(p1) * 0.075 - cos(p2) * 0.055 + cos(p3) * 0.035 + (r1 - 0.5) * 0.14 + (r2 - 0.5) * 0.09) * waveScale;
-        float gz = (cos(p1) * 0.045 + cos(p2) * 0.080 - cos(p3) * 0.035 + (r2 - 0.5) * 0.14 - (r1 - 0.5) * 0.09) * waveScale;
+        // 1. 7-Octave analytical directional wave derivatives + dual-scrolling micro-capillary ripple sheen
+        float4 wv = evaluateOceanWaves(float2(wx, wz), t, depthDamp);
+        float2 capUV1 = float2(wx, wz) * 0.068 + float2(t * 0.42, -t * 0.31);
+        float2 capUV2 = float2(wx * 0.80 - wz * 0.60, wx * 0.60 + wz * 0.80) * 0.115 + float2(-t * 0.55, t * 0.48);
+        float c1 = noise2D(capUV1);
+        float c1x = noise2D(capUV1 + float2(0.18, 0.0)) - c1;
+        float c1z = noise2D(capUV1 + float2(0.0, 0.18)) - c1;
+        float c2 = noise2D(capUV2);
+        float c2x = noise2D(capUV2 + float2(0.18, 0.0)) - c2;
+        float c2z = noise2D(capUV2 + float2(0.0, 0.18)) - c2;
+        float capStrength = mix(0.05, 0.14, distFade) * mix(0.40, 1.0, shoreBlend);
+        float gx = wv.x + (c1x + c2x * 0.75) * capStrength;
+        float gz = wv.y + (c1z + c2z * 0.75) * capStrength;
         N = normalize(float3(gx, -1.0, gz));
 
-        // Beer-Lambert exponential wavelength absorption (red absorbs fastest -> turquoise shallows -> deep oceanic sapphire!)
-        float3 sigma = float3(0.030, 0.0105, 0.0046);
-        float3 transmittance = exp(-depth * sigma);
+        // 2. Physical Snell Refraction into water (IOR 1.333) -> refracted seafloor position!
+        float3 refrDir = refract(-V, N, 1.0 / 1.333);
+        float rayLen = depth / max(0.32, abs(refrDir.y));
+        float2 refrXZ = float2(wx, wz) + refrDir.xz * min(rayLen, 160.0) * 0.42;
 
-        // Wet golden sandy seafloor + crisp dual-layer F2-F1 Voronoi ridge caustics with RGB dispersion
-        float3 wetSand = float3(0.58, 0.51, 0.22) * (0.90 + 0.18 * r1);
-        float causticMask = exp(-depth * 0.022) * smoothstep(0.5, 10.0, depth);
-        float2 caustUV1 = float2(wx, wz) * 0.026 + N.xz * 1.1;
-        float2 caustUV2 = float2(wx * 0.82 - wz * 0.57, wx * 0.57 + wz * 0.82) * 0.018 - N.xz * 0.8;
-        float cR = voronoiCaustic(caustUV1 + float2(0.035, 0.0), t) * 0.65 + voronoiCaustic(caustUV2 + float2(0.02, 0.0), -t * 0.8) * 0.45;
-        float cG = voronoiCaustic(caustUV1, t) * 0.65 + voronoiCaustic(caustUV2, -t * 0.8) * 0.45;
-        float cB = voronoiCaustic(caustUV1 - float2(0.035, 0.02), t) * 0.65 + voronoiCaustic(caustUV2 - float2(0.02, 0.01), -t * 0.8) * 0.45;
-        float3 caustics = float3(cR, cG, cB) * float3(0.62, 0.96, 1.0) * causticMask * 0.72;
+        // 3. Textured submerged golden sand + coastal stone pebbles + dual-layer F2-F1 RGB caustics
+        float sandMacro = fbm2(refrXZ * 0.0045);
+        float pebbleGrain = noise2D(refrXZ * 0.055);
+        float3 shallowBed = float3(0.66, 0.57, 0.25) * (0.84 + 0.26 * sandMacro) * (0.90 + 0.18 * pebbleGrain);
+        float3 deepBed = float3(0.18, 0.26, 0.22) * (0.85 + 0.25 * sandMacro);
+        float3 seafloorCol = mix(shallowBed, deepBed, smoothstep(14.0, 88.0, depth));
 
-        float3 deepScatter = mix(float3(0.02, 0.08, 0.22), float3(0.05, 0.34, 0.50), exp(-depth * 0.009));
-        albedo = deepScatter * (1.0 - transmittance * 0.84) + wetSand * transmittance;
-        // Caustics travel through the water column and only brighten sunlit seafloor
+        float causticMask = exp(-depth * 0.017) * smoothstep(0.6, 11.0, depth) * (0.45 + 0.55 * distFade);
+        float2 caustUV1 = refrXZ * 0.028 + N.xz * 1.35;
+        float2 caustUV2 = float2(refrXZ.x * 0.82 - refrXZ.y * 0.57, refrXZ.x * 0.57 + refrXZ.y * 0.82) * 0.020 - N.xz * 1.05;
+        float cR = voronoiCaustic(caustUV1 + float2(0.042, 0.0), t) * 0.68 + voronoiCaustic(caustUV2 + float2(0.025, 0.0), -t * 0.85) * 0.48;
+        float cG = voronoiCaustic(caustUV1, t) * 0.68 + voronoiCaustic(caustUV2, -t * 0.85) * 0.48;
+        float cB = voronoiCaustic(caustUV1 - float2(0.042, 0.022), t) * 0.68 + voronoiCaustic(caustUV2 - float2(0.025, 0.012), -t * 0.85) * 0.48;
+        float3 caustics = float3(cR, cG, cB) * float3(0.72, 0.98, 1.0) * causticMask * 0.92;
+
+        // 4. Physical Beer-Lambert optical path absorption (through refracted rayLen, not just vertical depth!)
+        float3 sigma = float3(0.032, 0.0102, 0.0044);
+        float3 transmittance = exp(-rayLen * sigma);
+        // Crystal aquamarine shallows -> deep emerald-teal -> rich abyssal sapphire
+        float3 shallowScatter = float3(0.04, 0.44, 0.54);
+        float3 abyssScatter   = float3(0.012, 0.065, 0.175);
+        float3 volumeCol = mix(abyssScatter, shallowScatter, exp(-depth * 0.011));
+        albedo = volumeCol * (1.0 - transmittance * 0.88) + seafloorCol * transmittance;
         sunOnlyEmissive += caustics * transmittance;
 
-        // Delicate animated shoreline surf ribbons (tapers smoothly to 0 right at depth = 0 -> zero hard polygon edge!)
-        float surfWave = sin(depth * 0.68 - t * 3.1 + r1 * 3.8) * 0.5 + 0.5;
-        float surfBand = exp(-depth * 0.14) * smoothstep(0.0, 2.8, depth);
-        float foamLace = smoothstep(0.52, 0.90, r2 * 0.62 + surfWave * 0.52) * surfBand * 0.68;
-        float foam = clamp(foamLace, 0.0, 0.72);
-        albedo = mix(albedo, float3(0.84, 0.92, 0.98), foam);
+        // 5. Backlit Emerald-Turquoise Wave-Crest Subsurface Scattering (signature GTA VI / tropical ocean look!)
+        float sssDir = pow(clamp(dot(V, normalize(-L + N * 0.48)), 0.0, 1.0), 3.0);
+        float sssGrazing = pow(1.0 - max(dot(N, V), 0.0), 2.2);
+        float sssCrest = clamp(wv.w * 0.75 + 0.25 * max(0.0, wv.z * 0.22), 0.0, 1.0);
+        float3 sssCol = float3(0.04, 0.62, 0.56) * (sssDir * 0.55 + sssGrazing * 0.28) * sssCrest * shoreBlend * 0.65;
+        sunOnlyEmissive += sssCol;
 
-        roughness = mix(0.06, 0.50, foam);
-        metallic = 0.04;
+        // 6. Local Bathymetry Slope -> Cliff-Base Splash Foam & Realistic Bank Reflection Occlusion!
+        float bL = sampleHeightBicubicPair(heightTex, in.worldTile.x - 0.18, in.worldTile.y, padLimit).y;
+        float bR = sampleHeightBicubicPair(heightTex, in.worldTile.x + 0.18, in.worldTile.y, padLimit).y;
+        float bD = sampleHeightBicubicPair(heightTex, in.worldTile.x, in.worldTile.y - 0.18, padLimit).y;
+        float bU = sampleHeightBicubicPair(heightTex, in.worldTile.x, in.worldTile.y + 0.18, padLimit).y;
+        float bankSlope = length(float2(bR - bL, bU - bD)) / 92.0; // > 0.6 = steep rocky cliff bank
+        float bankReflOcc = 1.0 - smoothstep(0.35, 1.35, bankSlope) * exp(-depth * 0.032) * 0.58;
 
-        // Physically-based Schlick Fresnel (F0 = 0.02 for water) mirroring exact Rayleigh/Mie twilight sky!
+        // Delicate rolling beach swash ribbons + crisp whitewater where swells kiss steep cliffs + wispy wind-streaked whitecaps
+        float swashPhase = sin(depth * 0.62 - t * 3.0 + c1 * 4.2) * 0.5 + 0.5;
+        float beachSwash = smoothstep(0.56, 0.92, c2 * 0.55 + swashPhase * 0.58) * exp(-depth * 0.13) * smoothstep(0.0, 2.4, depth) * 0.62;
+        float cliffSplash = smoothstep(0.45, 0.88, c1 * 0.6 + wv.w * 0.55) * smoothstep(0.50, 1.25, bankSlope) * exp(-depth * 0.18) * 0.52;
+        float windStreak = fbm2(float2(wx * 0.008 + t * 0.18, wz * 0.022 - t * 0.12));
+        float crestCap = smoothstep(0.76, 1.05, wv.w * 0.72 + windStreak * 0.48) * depthDamp * 0.16;
+        float foam = clamp(beachSwash + cliffSplash + crestCap, 0.0, 0.76);
+        albedo = mix(albedo, float3(0.86, 0.94, 1.0), foam);
+
+        roughness = mix(0.04, 0.52, foam);
+        metallic = 0.03;
+
+        // 7. Schlick Fresnel (F0 = 0.02) Mirroring Rayleigh/Mie Twilight Sky + Cirrus Clouds + Bank Occlusion
         float ndv = max(dot(N, V), 0.0);
         float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
         float3 reflDir = reflect(-V, N);
-        reflDir.y = min(reflDir.y, -0.015);
-        float3 skyRefl = evaluateAtmosphere(normalize(reflDir), u.sunDir.xyz);
-        // Sky reflection persists naturally even in mountain shadows (scaled gently at wet shoreline)
-        emissive += skyRefl * fresnel * (1.0 - foam * 0.75) * mix(0.45, 1.45, shoreBlend);
+        reflDir.y = min(reflDir.y, -0.012);
+        float3 rNorm = normalize(reflDir);
+        float3 skyRefl = evaluateAtmosphere(rNorm, u.sunDir.xyz);
+        // Mirror subtle backlit rose-gold twilight clouds on the water surface!
+        float2 rCloudUV = rNorm.xz / max(0.08, -rNorm.y + 0.12) * 0.42 + float2(t * 0.014, -t * 0.005);
+        float rCloud = smoothstep(0.44, 0.78, fbm2(rCloudUV * float2(1.5, 2.8)));
+        float3 rCloudCol = mix(float3(0.28, 0.22, 0.46), float3(0.95, 0.46, 0.42), max(dot(rNorm, L), 0.0));
+        skyRefl = mix(skyRefl, rCloudCol * 0.82, rCloud * 0.34 * smoothstep(-0.02, -0.35, rNorm.y));
+        emissive += skyRefl * fresnel * bankReflOcc * (1.0 - foam * 0.78) * mix(0.55, 1.55, shoreBlend);
 
-        // Crisp HDR sun-glitter sparkles across wave crests (occluded in directional shadows!)
-        float waterSpec = pow(max(dot(N, H), 0.0), 180.0);
-        sunOnlyEmissive += float3(1.0, 0.88, 0.72) * waterSpec * (1.0 - foam) * shoreBlend * 2.65;
+        // 8. Dual-Lobe Sunset Sun-Path Glitter: warm liquid sheen + dancing HDR diamond sparkles!
+        float ndh = max(dot(N, H), 0.0);
+        float broadGlint = pow(ndh, 52.0) * 0.38;
+        float diamondSparkle = pow(ndh, 360.0) * 4.10;
+        sunOnlyEmissive += float3(1.0, 0.84, 0.66) * (broadGlint + diamondSparkle) * (1.0 - foam) * shoreBlend;
     } else {
-        // Rich procedural 2026 Virus landscape preserving iconic emerald/gold/ochre/alpine palette!
-        float macro = fbm2(in.worldTile * 0.65);
-        float detail = fbm2(in.worldTile * 4.5);
-        float micro = noise2D(in.worldTile * 18.0);
+        // Real 2026 Organic Natural Terrain (zero checkerboard! domain-warped meadows, fractured granite cliffs, rippled beach dunes)
+        float2 tileP = in.worldTile;
+        float2 warp = float2(fbm2(tileP * 0.44), fbm2(tileP * 0.44 + float2(7.3, 13.1))) * 0.88;
+        float macro = fbm2(tileP * 0.52 + warp);
+        float mid = fbm2(tileP * 2.15 + warp * 0.45);
+        float fine = fbm2(tileP * 8.2);
+        float micro = noise2D(tileP * 24.0);
         float slope = 1.0 - clamp(-N.y, 0.0, 1.0); // 0 = flat, 1 = vertical cliff
 
-        float3 sandCol   = float3(0.84, 0.76, 0.28); // Iconic golden Virus beach
-        float3 meadowCol = float3(0.18, 0.64, 0.20); // Vibrant lush emerald grass
-        float3 highland  = float3(0.68, 0.50, 0.16); // Warm ochre/terracotta hills
-        float3 alpineCol = float3(0.36, 0.48, 0.22); // Deep mountain pine-olive
-        float3 cliffCol  = float3(0.34, 0.32, 0.28); // Rugged slate cliff rock
+        // Natural coastal-to-alpine palette honoring Virus's sunlit green/gold world without any grid pattern
+        float3 beachDry   = float3(0.76, 0.67, 0.36); // Natural warm golden beach sand
+        float3 coastalGrass = float3(0.36, 0.56, 0.22); // Sun-warmed coastal sedge grass
+        float3 meadowDeep = float3(0.14, 0.46, 0.16); // Lush deep emerald pasture
+        float3 meadowSun  = float3(0.28, 0.62, 0.18); // Sunlit clover & wild meadow
+        float3 highland   = float3(0.56, 0.44, 0.20); // Warm highland heather & ochre soil
+        float3 alpineCol  = float3(0.28, 0.38, 0.20); // High mountain pine-moss ridge
 
-        // Smooth elevation bands echoing Virus's height-banded land palette
-        float3 land = mix(sandCol, meadowCol, smoothstep(14.0, 88.0, elev));
-        float bandWave = sin(elev * 0.032 + macro * 2.5) * 0.5 + 0.5;
-        land = mix(land, highland, smoothstep(115.0, 290.0, elev) * (0.35 + 0.65 * bandWave));
-        land = mix(land, alpineCol, smoothstep(280.0, 480.0, elev));
+        // Organic patch variation across grass meadows (sweeping natural fields, zero grid!)
+        float3 grassBiome = mix(meadowDeep, meadowSun, smoothstep(0.25, 0.78, macro * 0.68 + mid * 0.32));
+        grassBiome = mix(grassBiome, coastalGrass, smoothstep(0.58, 0.88, mid) * 0.42);
+        // Subtle wind-blown beach dune ripples near sea level
+        float duneRipple = sin((wx * 0.045 + wz * 0.025) + macro * 5.0) * 0.5 + 0.5;
+        float3 sandCol = beachDry * (0.92 + 0.14 * duneRipple) * (0.94 + 0.12 * micro);
 
-        // Preserve subtle Virus checkerboard terrain rhythm for nostalgic clarity while staying organic
-        float checker = fmod(floor(in.worldTile.x) + floor(in.worldTile.y), 2.0);
-        land *= (0.94 + 0.08 * checker);
+        // Smooth natural altitude biome transitions (warped by macro noise so elevation lines curve organically!)
+        float elevWarped = elev + (macro - 0.5) * 42.0;
+        float3 land = mix(sandCol, grassBiome, smoothstep(8.0, 58.0, elevWarped));
+        land = mix(land, highland, smoothstep(135.0, 310.0, elevWarped) * (0.40 + 0.60 * macro));
+        land = mix(land, alpineCol, smoothstep(295.0, 480.0, elevWarped));
 
-        // Rocky strata on steep slopes
-        float rockBlend = smoothstep(0.16, 0.42, slope);
-        float strata = 0.88 + 0.22 * sin(elev * 0.16 + detail * 4.0);
-        land = mix(land, cliffCol * strata, rockBlend);
+        // Realistic fractured granite / basalt cliffs with vertical fissures & moss ledges (no repeating stripes!)
+        float rockBlend = smoothstep(0.14, 0.38, slope);
+        float rockWarp = fbm2(float2(wx, wz) * 0.0055 + float2(elev * 0.004, -elev * 0.003));
+        float fissure = abs(fbm2(float2(wx * 0.011 + wz * 0.007, elev * 0.016) + rockWarp * 1.4) - 0.5) * 2.0;
+        float crackShade = smoothstep(0.05, 0.35, fissure);
+        float3 graniteLight = float3(0.46, 0.44, 0.40);
+        float3 basaltDark   = float3(0.20, 0.19, 0.21);
+        float3 cliffRock = mix(basaltDark, graniteLight, clamp(rockWarp * 0.75 + fine * 0.35, 0.0, 1.0)) * (0.62 + 0.38 * crackShade);
+        // Subtle emerald moss clinging to gentler upper rock ledges
+        float ledgeMoss = smoothstep(0.42, 0.18, slope) * smoothstep(24.0, 80.0, elev) * smoothstep(0.42, 0.72, mid);
+        cliffRock = mix(cliffRock, meadowDeep * 0.85, ledgeMoss * 0.65);
+        land = mix(land, cliffRock, rockBlend);
 
-        // Organic micro-texture grain (grass / soil / sand)
-        land *= (0.86 + 0.26 * detail + (micro - 0.5) * 0.09);
+        // Fine soil/grass blade/pebble micro-albedo detail
+        land *= (0.86 + 0.24 * fine + (micro - 0.5) * 0.10);
 
-        // Subtle wet darkened sand collar right above the waterline so beach meets sea seamlessly!
-        float wetBeach = smoothstep(11.0, 1.2, elev) * (1.0 - rockBlend);
-        land *= mix(1.0, 0.70, wetBeach);
+        // Subtle wet darkened sand & rock collar right above the waterline so beach meets sea seamlessly!
+        float wetShore = smoothstep(10.0, 0.6, elev);
+        land *= mix(1.0, 0.66, wetShore);
 
-        // Perturb surface normal gently for crisp rock/grass micro-relief
-        float3 bump = float3((detail - 0.5) * 0.16, 0.0, (micro - 0.5) * 0.16);
-        N = normalize(N + bump);
+        // Real gradient-bump micro-normal relief (finite-difference derivatives of fine grass & fractured rock!)
+        float epsB = 0.06;
+        float hC = fine * 0.65 + micro * 0.35;
+        float hX = fbm2((tileP + float2(epsB, 0.0)) * 8.2) * 0.65 + noise2D((tileP + float2(epsB, 0.0)) * 24.0) * 0.35;
+        float hZ = fbm2((tileP + float2(0.0, epsB)) * 8.2) * 0.65 + noise2D((tileP + float2(0.0, epsB)) * 24.0) * 0.35;
+        float bumpAmp = mix(0.22, 0.58, rockBlend) * (1.0 - wetShore * 0.45);
+        N = normalize(N + float3((hC - hX) * bumpAmp, 0.0, (hC - hZ) * bumpAmp));
 
         albedo = clamp(land, 0.0, 1.0);
-        roughness = mix(mix(0.80, 0.62, rockBlend), 0.26, wetBeach);
+        roughness = mix(mix(0.84, 0.68, rockBlend), 0.24, wetShore);
     }
 
     // Pulsing bioluminescent Virus Infection (smooth organic tendrils spreading across infected tiles!)
@@ -1277,6 +1386,7 @@ final class MetalRenderer {
     let hdTerrainVertexCount: Int
     var uploadedWorldId: Int = -1
     var terrainMetaBytes = [UInt8](repeating: 0, count: 256 * 256 * 4)
+    var smoothSurfaceY = [Float](repeating: 1376.0, count: 256 * 256)
 
     // Pre-subdivided High-Polygon 3D Models (all 43)
     let hdModels: [HdModelMesh]
@@ -1469,8 +1579,8 @@ final class MetalRenderer {
         }
         fontTexture = fTex
 
-        // 2026 Retina High-DPI Font Atlas (1024x384)
-        retinaFont = RetinaFontAtlas(device: device)
+        // 2026 Virus-Authentic High-DPI Chamfered Font Atlas (reconstructed from original 1988 font.bin!)
+        retinaFont = RetinaFontAtlas(device: device, assets: assets)
 
         // GPU Terrain Textures (256x256 rg32Float height+bathymetry, 256x256 rgba8 meta, 16x16 launchpad colors)
         terrainHeightTex = device.makeTexture(descriptor: MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Float, width: 256, height: 256, mipmapped: false))!
@@ -1583,6 +1693,32 @@ final class MetalRenderer {
             }
             heightPairs.withUnsafeBytes { raw in
                 terrainHeightTex.replace(region: MTLRegionMake2D(0, 0, 256, 256), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 256 * 8)
+            }
+            // Mirror the exact GPU C2 Cubic B-Spline height (weights [1/6, 4/6, 1/6] in X & Z)
+            // so every hut, gazebo, tree, and radar sits 100% flush on the rendered terrain!
+            let padLim = Int(terrain.padLimit >> 8)
+            var rowSmooth = [Float](repeating: 1376.0, count: 256 * 256)
+            for tz in 0..<256 {
+                let rowOff = tz * 256
+                for tx in 0..<256 {
+                    let bL = heightPairs[rowOff + ((tx - 1) & 255)].y
+                    let bC = heightPairs[rowOff + tx].y
+                    let bR = heightPairs[rowOff + ((tx + 1) & 255)].y
+                    rowSmooth[rowOff + tx] = (bL + 4.0 * bC + bR) * (1.0 / 6.0)
+                }
+            }
+            for tz in 0..<256 {
+                let rD = ((tz - 1) & 255) * 256
+                let rC = tz * 256
+                let rU = ((tz + 1) & 255) * 256
+                for tx in 0..<256 {
+                    if tx < padLim && tz < padLim {
+                        smoothSurfaceY[rC + tx] = 1056.0
+                    } else {
+                        let bathy = (rowSmooth[rD + tx] + 4.0 * rowSmooth[rC + tx] + rowSmooth[rU + tx]) * (1.0 / 6.0)
+                        smoothSurfaceY[rC + tx] = min(bathy, 1376.0)
+                    }
+                }
             }
         }
 
@@ -1973,6 +2109,7 @@ final class MetalRenderer {
         enc.setFragmentTexture(terrainMetaTex, index: 0)
         enc.setFragmentTexture(launchpadTex, index: 1)
         enc.setFragmentTexture(shadowMapTex, index: 2)
+        enc.setFragmentTexture(terrainHeightTex, index: 3)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: hdTerrainVertexCount)
     }
 
@@ -2080,8 +2217,10 @@ final class MetalRenderer {
                 let rx = Float(dx * 256) - fracX
                 if abs(rx) > rz * 1.15 + 600.0 { continue }
 
-                let s = terrain.sampleCached(UInt16(tx << 8), UInt16(tz << 8))
-                let basePos = SIMD3<Float>(rx, Float(s.height) - camYf, rz)
+                let groundY = smoothSurfaceY[tz * 256 + tx]
+                // Skip non-water land scenery if C2 shoreline smoothing submerged the tile rim
+                if obj != 0x0C && groundY >= 1374.5 { continue }
+                let basePos = SIMD3<Float>(rx, groundY - camYf, rz)
                 if obj == 0x0B {
                     hdDrawList.append(HdDrawItem(modelIdx: ModelId.radarBase.rawValue, rot: nil, pos: basePos, castsShadow: true, windParams: .zero))
                     hdDrawList.append(HdDrawItem(modelIdx: ModelId.radarDish.rawValue, rot: radarSpin, pos: basePos + SIMD3<Float>(0, -336, 0), castsShadow: true, windParams: .zero))
@@ -2154,10 +2293,14 @@ final class MetalRenderer {
                 hdDrawList.append(HdDrawItem(modelIdx: ModelId.debris.rawValue, rot: tumbleRot, pos: rel, castsShadow: true, windParams: .zero))
             case .fishR:
                 let mid: ModelId = (game.frame & 1) != 0 ? .fishR0 : .fishR1
-                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, castsShadow: false, windParams: .zero))
+                let pitch = atan2(Float(p.vy), max(16.0, abs(Float(p.vx)))) * 0.65
+                let fishRot = Mat3Fixed.fromPitchYawFloat(pitch, 0)
+                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: fishRot, pos: rel, castsShadow: false, windParams: .zero))
             case .fishL:
                 let mid: ModelId = (game.frame & 1) != 0 ? .fishL0 : .fishL1
-                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, castsShadow: false, windParams: .zero))
+                let pitch = atan2(Float(p.vy), max(16.0, abs(Float(p.vx)))) * 0.65
+                let fishRot = Mat3Fixed.fromPitchYawFloat(-pitch, 0)
+                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: fishRot, pos: rel, castsShadow: false, windParams: .zero))
             case .smoke:
                 let sz: Float = 28.0 + Float(16 - min(16, p.life)) * 2.2
                 emitGlowQuad(center: rel, halfSize: sz, color: SIMD4<Float>(0.18, 0.20, 0.24, 0.42), sharpness: 2.4, isSmoke: true, into: &vertsParticlesAlpha)
@@ -2810,6 +2953,32 @@ final class MetalRenderer {
         }
     }
 
+    private func measureHudTextWidth(_ text: String, size: Float = 8.4) -> Float {
+        if hdMode {
+            let cellW = size * 0.92
+            var w: Float = 0
+            for ch in text.utf8 {
+                if ch < 32 || ch >= 127 { w += size * 0.45; continue }
+                w += retinaFont.glyphs[Int(ch) - 32].advanceNorm * cellW
+            }
+            return w
+        } else {
+            var w: Float = 0
+            for ch in text.utf8 {
+                if ch < 32 { continue }
+                let idx = min(Int(ch) - 32, 107)
+                let adv = assets.font[idx * 10 + 9]
+                w += Float(adv > 0 ? adv : 5)
+            }
+            return w
+        }
+    }
+
+    private func addCenteredHudText(centerX: Float = 160.0, y: Float, size: Float = 8.4, color: SIMD4<Float>, text: String) {
+        let w = measureHudTextWidth(text, size: size)
+        addHudText(centerX - w * 0.5, y, size: size, color: color, text: text)
+    }
+
     private func addHudText(_ x: Float, _ y: Float, size: Float = 8.4, color: SIMD4<Float>, text: String) {
         if hdMode {
             addRetinaText(x, y, size: size, color: color, text: text)
@@ -2822,25 +2991,26 @@ final class MetalRenderer {
     private func addHudBar(game: VirusGameEngine, fullWidth: Bool) {
         let startX: Float = fullWidth ? 0 : 64
         if hdMode {
-            // Sleek 2026 glassmorphic top HUD bar with glowing cyan hairline border
-            addRect(startX, 0, 320 - startX, 16, color: SIMD4<Float>(0.03, 0.05, 0.11, 0.76))
-            addRect(startX, 15.3, 320 - startX, 0.7, color: SIMD4<Float>(0.22, 0.74, 0.98, 0.55))
+            // Authentic 1988 Virus beveled Amiga steel-slate tactical HUD bar
+            addRect(startX, 0, 320 - startX, 16, color: SIMD4<Float>(0.04, 0.06, 0.10, 0.88))
+            addRect(startX, 14.8, 320 - startX, 0.6, color: SIMD4<Float>(0.42, 0.50, 0.62, 0.80))
+            addRect(startX, 15.4, 320 - startX, 0.7, color: SIMD4<Float>(0.02, 0.03, 0.06, 0.95))
 
-            let labelCol = SIMD4<Float>(0.55, 0.78, 0.98, 0.95)
+            let labelCol = SIMD4<Float>(0.62, 0.74, 0.86, 0.95)
             let valCol = SIMD4<Float>(0.98, 0.99, 1.0, 1.0)
-            addRetinaText(78, 1.0, size: 6.2, color: labelCol, text: "SCORE")
-            addRetinaText(78, 7.2, size: 8.6, color: valCol, text: "\(game.score)")
+            addRetinaText(76, 1.2, size: 5.8, color: labelCol, text: "SCORE")
+            addRetinaText(76, 7.6, size: 8.0, color: valCol, text: "\(game.score)")
 
-            addRetinaText(208, 1.0, size: 6.2, color: labelCol, text: "WAVE")
-            addRetinaText(214, 7.2, size: 8.6, color: SIMD4<Float>(1.0, 0.92, 0.45, 1.0), text: "\(game.wave + 1)")
+            addRetinaText(206, 1.2, size: 5.8, color: labelCol, text: "WAVE")
+            addRetinaText(212, 7.6, size: 8.0, color: SIMD4<Float>(1.0, 0.90, 0.34, 1.0), text: "\(game.wave + 1)")
 
-            addRetinaText(260, 1.0, size: 6.2, color: labelCol, text: "HI-SCORE")
-            addRetinaText(260, 7.2, size: 8.6, color: valCol, text: "\(game.highScore)")
+            addRetinaText(256, 1.2, size: 5.8, color: labelCol, text: "HI-SCORE")
+            addRetinaText(256, 7.6, size: 8.0, color: valCol, text: "\(game.highScore)")
 
             // Crisp vector green delta-lander life icons & red missiles (or golden CHEAT badge)
             if game.cheatInfiniteLives {
-                addRetinaText(130, 1.0, size: 6.0, color: SIMD4<Float>(1.0, 0.86, 0.24, 1.0), text: "CHEAT MODE")
-                addRetinaText(128, 7.4, size: 7.4, color: SIMD4<Float>(0.32, 1.0, 0.56, 1.0), text: "INF LIVES/MSL")
+                addRetinaText(128, 1.2, size: 5.8, color: SIMD4<Float>(1.0, 0.86, 0.24, 1.0), text: "CHEAT MODE")
+                addRetinaText(126, 7.8, size: 6.8, color: SIMD4<Float>(0.24, 0.96, 0.44, 1.0), text: "INF LIVES/MSL")
             } else {
                 for i in 0..<min(game.lives, 8) {
                     let lx = Float(168 - i * 9)
@@ -3005,9 +3175,11 @@ final class MetalRenderer {
         if hdMode {
             updateRadarHD(game: game)
             drawTexturedRect(enc: enc, texture: radarTextureHD, x: 0, y: 0, w: 64, h: 64, tint: SIMD4<Float>(1, 1, 1, 0.94), linear: true)
-            // Sleek cyan bezel around tactical HD radar
-            addRect(0, 63.3, 64, 0.7, color: SIMD4<Float>(0.22, 0.74, 0.98, 0.65))
-            addRect(63.3, 0, 0.7, 64, color: SIMD4<Float>(0.22, 0.74, 0.98, 0.65))
+            // Crisp beveled Amiga steel radar frame
+            addRect(0, 63.0, 64, 0.6, color: SIMD4<Float>(0.42, 0.50, 0.62, 0.85))
+            addRect(63.0, 0, 0.6, 64, color: SIMD4<Float>(0.42, 0.50, 0.62, 0.85))
+            addRect(0, 63.6, 64, 0.6, color: SIMD4<Float>(0.02, 0.03, 0.06, 0.95))
+            addRect(63.6, 0, 0.6, 64, color: SIMD4<Float>(0.02, 0.03, 0.06, 0.95))
         } else {
             let pal = assets.palettesU32[game.paletteIndex == 0 ? 0 : 3]
             for i in 0..<(64 * 64) {
@@ -3056,44 +3228,92 @@ final class MetalRenderer {
             }
         }
 
-        // Floating 3D score popups
-        let camXf = lerpWrap16(game.prevCamX, game.camX, a)
-        let camYf = lerpWrap16(game.prevCamY, game.camY, a)
-        let camZf = lerpWrap16(game.prevCamZ, game.camZ, a)
-        for p in game.particles where p.kind == .scorePopup {
-            let rel = worldToCam(wx: Float(p.x), wy: Float(p.y), wz: Float(p.z), camX: camXf, camY: camYf, camZ: camZf)
-            if rel.z > 200 && rel.z < 5000 {
-                let sx = (rel.x * 256.0) / rel.z + 160.0
-                let sy = (rel.y * 256.0) / rel.z + 86.0
-                addHudText(sx, sy, size: 8.6, color: SIMD4<Float>(1, 0.96, 0.55, 1), text: "+\(p.value)")
+        // Floating 3D score popups (hidden while paused so they never overlap the pause card!)
+        if !game.paused {
+            let camXf = lerpWrap16(game.prevCamX, game.camX, a)
+            let camYf = lerpWrap16(game.prevCamY, game.camY, a)
+            let camZf = lerpWrap16(game.prevCamZ, game.camZ, a)
+            for p in game.particles where p.kind == .scorePopup {
+                let rel = worldToCam(wx: Float(p.x), wy: Float(p.y), wz: Float(p.z), camX: camXf, camY: camYf, camZ: camZf)
+                if rel.z > 200 && rel.z < 5000 {
+                    let sx = (rel.x * 256.0) / rel.z + 160.0
+                    let sy = (rel.y * 256.0) / rel.z + 86.0
+                    addHudText(sx, sy, size: 8.6, color: SIMD4<Float>(1, 0.96, 0.55, 1), text: "+\(p.value)")
+                }
             }
+        }
+
+        // Helper: 1988 Virus / Amiga beveled steel-slate tactical frame (zero generic web-card glow!)
+        func addVirusBevelPanel(x bx: Float, y by: Float, w bw: Float, h bh: Float, accent: SIMD4<Float>) {
+            addRect(bx, by, bw, bh, color: SIMD4<Float>(0.04, 0.055, 0.095, 0.90))
+            // Classic 2-tone Amiga steel bevel: bright top-left, dark bottom-right
+            let hi = SIMD4<Float>(0.54, 0.62, 0.74, 0.92)
+            let lo = SIMD4<Float>(0.01, 0.02, 0.04, 0.96)
+            addRect(bx, by, bw, 1.1, color: hi)
+            addRect(bx, by, 1.1, bh, color: hi)
+            addRect(bx, by + bh - 1.2, bw, 1.2, color: lo)
+            addRect(bx + bw - 1.2, by, 1.2, bh, color: lo)
+            // Sharp inner tactical accent stripe + corner ticks
+            addRect(bx + 2.5, by + 2.2, bw - 5.0, 0.9, color: accent)
+            addRect(bx + 2.5, by + bh - 3.1, bw - 5.0, 0.9, color: accent * SIMD4<Float>(1, 1, 1, 0.55))
         }
 
         // Mode banners
         if game.paused {
-            addRect(114, 86, 92, 22, color: SIMD4<Float>(0.02, 0.04, 0.10, 0.80))
-            addHudText(134, 92, color: SIMD4<Float>(1, 1, 1, 1), text: "PAUSED")
+            if hdMode {
+                // Authentic 1988 Virus beveled tactical pause plate with twin Lander chevrons
+                addRect(0, 16, 320, 184, color: SIMD4<Float>(0.01, 0.015, 0.035, 0.34))
+                let bx: Float = 72, by: Float = 66, bw: Float = 176, bh: Float = 66
+                addVirusBevelPanel(x: bx, y: by, w: bw, h: bh, accent: SIMD4<Float>(0.20, 0.92, 0.40, 0.90))
+
+                // Twin iconic Virus green delta-lander emblems flanking PAUSED
+                let emY: Float = by + 15.5
+                addTri2D(bx + 20, emY, bx + 30, emY - 4.8, bx + 30, emY + 4.8, color: SIMD4<Float>(0.18, 0.92, 0.36, 1.0))
+                addTri2D(bx + 22, emY, bx + 30, emY - 3.2, bx + 30, emY, color: SIMD4<Float>(0.58, 1.0, 0.68, 1.0))
+                addTri2D(bx + bw - 20, emY, bx + bw - 30, emY - 4.8, bx + bw - 30, emY + 4.8, color: SIMD4<Float>(0.18, 0.92, 0.36, 1.0))
+                addTri2D(bx + bw - 22, emY, bx + bw - 30, emY - 3.2, bx + bw - 30, emY, color: SIMD4<Float>(0.58, 1.0, 0.68, 1.0))
+
+                addCenteredHudText(y: by + 9.2, size: 12.2, color: SIMD4<Float>(0.98, 0.99, 1.0, 1.0), text: "PAUSED")
+                addRect(bx + 14, by + 26.5, bw - 28, 0.7, color: SIMD4<Float>(0.42, 0.50, 0.62, 0.45))
+
+                addCenteredHudText(y: by + 31.5, size: 6.2, color: SIMD4<Float>(1.0, 0.88, 0.28, 1.0), text: "P / OPTIONS : RESUME")
+                addCenteredHudText(y: by + 43.0, size: 5.4, color: SIMD4<Float>(0.76, 0.86, 0.96, 0.95), text: "H: HD/1988    C: CHEAT")
+                addCenteredHudText(y: by + 53.0, size: 5.4, color: SIMD4<Float>(0.62, 0.74, 0.86, 0.90), text: "B: BLOOM   G: SHADOWS   M: MUTE")
+            } else {
+                addRect(114, 86, 92, 22, color: SIMD4<Float>(0.02, 0.04, 0.10, 0.82))
+                addCenteredHudText(y: 93, color: SIMD4<Float>(1, 1, 1, 1), text: "PAUSED")
+            }
         } else if game.mode == .waveClear {
-            addRect(66, 66, 188, 110, color: SIMD4<Float>(0.02, 0.04, 0.10, 0.84))
-            addHudText(82, 74, color: SIMD4<Float>(1, 1, 1, 1), text: "Attack Wave \(game.wave) Completed")
-            addHudText(88, 98, color: SIMD4<Float>(1.0, 0.30, 0.35, 1), text: "Infected:   \(game.tallyInfected)")
-            addHudText(88, 112, color: SIMD4<Float>(0.25, 0.95, 0.45, 1), text: "Uninfected: \(game.tallyUninfected)")
-            addHudText(88, 132, color: SIMD4<Float>(1.0, 0.90, 0.32, 1), text: "Bonus:      \(game.tallyBonus)")
+            let bx: Float = 56, by: Float = 62, bw: Float = 208, bh: Float = 112
+            if hdMode {
+                addVirusBevelPanel(x: bx, y: by, w: bw, h: bh, accent: SIMD4<Float>(1.0, 0.76, 0.18, 0.90))
+            } else {
+                addRect(bx, by, bw, bh, color: SIMD4<Float>(0.02, 0.05, 0.12, 0.86))
+            }
+            addCenteredHudText(y: by + 10, size: 8.4, color: SIMD4<Float>(1, 1, 1, 1), text: "ATTACK WAVE \(game.wave) COMPLETED")
+            addHudText(82, by + 34, size: 7.6, color: SIMD4<Float>(1.0, 0.30, 0.35, 1), text: "INFECTED:   \(game.tallyInfected)")
+            addHudText(82, by + 48, size: 7.6, color: SIMD4<Float>(0.25, 0.95, 0.45, 1), text: "UNINFECTED: \(game.tallyUninfected)")
+            addHudText(82, by + 68, size: 7.6, color: SIMD4<Float>(1.0, 0.90, 0.32, 1), text: "BONUS:      \(game.tallyBonus)")
             if game.tallyRemaining <= 0 {
-                addHudText(76, 158, color: SIMD4<Float>(1, 1, 1, 1), text: "<Press SPACE or CLICK>")
+                addCenteredHudText(y: by + 94, size: 6.8, color: SIMD4<Float>(0.86, 0.94, 1.0, 1), text: "PRESS SPACE OR CLICK")
             }
         } else if game.mode == .gameOver || (!game.cheatInfiniteLives && game.mode == .dying && game.lives <= 1 && game.modeTimer >= 16) {
-            addRect(108, 88, 104, 24, color: SIMD4<Float>(0.02, 0.04, 0.10, 0.82))
-            addHudText(128, 96, color: SIMD4<Float>(1, 0.30, 0.25, 1), text: "GAME OVER")
+            let bx: Float = 88, by: Float = 84, bw: Float = 144, bh: Float = 28
+            if hdMode {
+                addVirusBevelPanel(x: bx, y: by, w: bw, h: bh, accent: SIMD4<Float>(1.0, 0.24, 0.24, 0.95))
+            } else {
+                addRect(bx, by, bw, bh, color: SIMD4<Float>(0.03, 0.04, 0.10, 0.86))
+            }
+            addCenteredHudText(y: by + 8.5, size: 10.6, color: SIMD4<Float>(1, 0.30, 0.25, 1), text: "GAME OVER")
             if game.mode == .gameOver {
-                addHudText(76, 174, color: SIMD4<Float>(1, 1, 1, 1), text: "<Press SPACE or CLICK>")
+                addCenteredHudText(y: 174, size: 7.2, color: SIMD4<Float>(1, 1, 1, 1), text: "PRESS SPACE OR CLICK")
             }
         } else if game.demoMode {
             if hdMode {
-                addRect(94, 184, 132, 13, color: SIMD4<Float>(0.02, 0.04, 0.10, 0.68))
-                addRetinaText(110, 186.5, size: 7.8, color: SIMD4<Float>(1.0, 0.92, 0.32, 1.0), text: "DEMO - CLICK TO PLAY")
+                addVirusBevelPanel(x: 84, y: 182, w: 152, h: 15, accent: SIMD4<Float>(1.0, 0.84, 0.22, 0.85))
+                addCenteredHudText(y: 186.2, size: 6.8, color: SIMD4<Float>(1.0, 0.90, 0.30, 1.0), text: "DEMO - CLICK TO PLAY")
             } else {
-                addHudText(114, 188, color: assets.colorRGBA(7), text: "DEMO - CLICK TO PLAY")
+                addCenteredHudText(y: 188, color: assets.colorRGBA(7), text: "DEMO - CLICK TO PLAY")
             }
         }
     }

@@ -376,7 +376,7 @@ final class VirusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 }
 
 /// Offscreen Metal 3D GPU verification render -> PNG file (used by CI/testing).
-func runHeadlessMetalRender(outPath: String, titleOnly: Bool, demo: Bool, frames: Int, hdMode: Bool) throws {
+func runHeadlessMetalRender(outPath: String, titleOnly: Bool, demo: Bool, frames: Int, hdMode: Bool, paused: Bool = false, waveNum: Int = 1) throws {
     guard let device = MTLCreateSystemDefaultDevice() else {
         fatalError("No Metal GPU available.")
     }
@@ -390,6 +390,12 @@ func runHeadlessMetalRender(outPath: String, titleOnly: Bool, demo: Bool, frames
     let game = VirusGameEngine(assets: assets, audio: audio)
     if !titleOnly {
         game.startNewGame(demo: demo)
+        if waveNum > 1 {
+            game.wave = UInt16(waveNum - 1)
+            game.terrain.generate(worldId: (waveNum - 1) % 3, prng: &game.prng)
+            game.spawnWave(game.wave)
+            game.resetLanderOnPad()
+        }
         let trailStart = max(0, frames - 24)
         for f in 0..<frames {
             game.stepFrame(InputState())
@@ -397,6 +403,7 @@ func runHeadlessMetalRender(outPath: String, titleOnly: Bool, demo: Bool, frames
                 renderer.recordTrailTick(game: game)
             }
         }
+        if paused { game.paused = true }
     }
 
     let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
@@ -465,12 +472,17 @@ struct VirusMetalApp {
             let titleOnly = args.contains("--title")
             let demo = args.contains("--demo")
             let hdMode = !args.contains("--classic")
+            let paused = args.contains("--paused")
             var frames = 2
             if let fIdx = args.firstIndex(of: "--frames"), fIdx + 1 < args.count, let f = Int(args[fIdx + 1]) {
                 frames = f
             }
+            var waveNum = 1
+            if let wIdx = args.firstIndex(of: "--wave"), wIdx + 1 < args.count, let wv = Int(args[wIdx + 1]) {
+                waveNum = wv
+            }
             do {
-                try runHeadlessMetalRender(outPath: outPath, titleOnly: titleOnly, demo: demo, frames: frames, hdMode: hdMode)
+                try runHeadlessMetalRender(outPath: outPath, titleOnly: titleOnly, demo: demo, frames: frames, hdMode: hdMode, paused: paused, waveNum: waveNum)
                 return
             } catch {
                 fatalError("Headless Metal render failed: \(error)")

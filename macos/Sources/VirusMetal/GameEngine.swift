@@ -780,8 +780,8 @@ final class VirusGameEngine {
                     }
                 } else {
                     let kind: ParticleKind = (r & 4) != 0 ? .fishR : .fishL
-                    let fvx: Int16 = kind == .fishR ? 0x3C : -0x3C
-                    spawnJitteredParticle(kind, wx, 0x0558, wz, fvx, -0x14, 0, 11, 100, 2)
+                    let fvx: Int16 = kind == .fishR ? 0x2A : -0x2A
+                    spawnJitteredParticle(kind, wx, 0x055A, wz, fvx, -0x0F, 0, 13, 24, 3)
                 }
             }
         }
@@ -1178,14 +1178,11 @@ final class VirusGameEngine {
             case .fishR, .fishL:
                 particles[i].vy &+= gravity
                 let s = terrain.sampleCached(UInt16(bitPattern: px), UInt16(bitPattern: pz))
-                if py > s.height {
+                if py >= VirusTerrain.seaLevel || py > s.height {
                     if s.color == 8 {
-                        for _ in 0..<8 { spawnJitteredParticle(.splash, px, 0x0558, pz, 0, -5, 0, 11, 40, 0) }
-                        alive = false
-                    } else {
-                        particles[i].y = s.height
-                        particles[i].vx = 0; particles[i].vy = 0; particles[i].vz = 0
+                        for _ in 0..<6 { spawnJitteredParticle(.splash, px, 0x0558, pz, 0, -5, 0, 11, 28, 0) }
                     }
+                    alive = false
                 }
 
             case .scorePopup:
