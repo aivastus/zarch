@@ -307,7 +307,10 @@ async function boot() {
       const missile = btn(6) || btn(1) || btn(3);
       const pauseNow = btn(9);         // Options/Start
       const cheatNow = btn(15);        // D-pad Right
-      const startNow = btn(0) || btn(5) || btn(4) || btn(9);
+      let anyBtnNow = false;
+      for (let i = 0; i < gp.buttons.length; i++) {
+        if (btn(i)) { anyBtnNow = true; break; }
+      }
 
       if (pauseNow && !gpPrevPause && game.mode === GameMode.playing) {
         game.paused = !game.paused;
@@ -316,12 +319,12 @@ async function boot() {
       if (cheatNow && !gpPrevCheat) {
         game.cheatInfiniteLives = !game.cheatInfiniteLives;
       }
-      const spacePulse = startNow && !gpPrevStart && game.mode !== GameMode.playing;
+      const spacePulse = anyBtnNow && !gpPrevStart && (game.mode !== GameMode.playing || game.demoMode);
       gpPrevPause = pauseNow;
       gpPrevCheat = cheatNow;
-      gpPrevStart = startNow;
+      gpPrevStart = anyBtnNow;
 
-      if (mag > dz || thrust || fire || missile || pauseNow || cheatNow || startNow) {
+      if (mag > dz || anyBtnNow) {
         gpModeActive = true;
         touchModeActive = false;
       }

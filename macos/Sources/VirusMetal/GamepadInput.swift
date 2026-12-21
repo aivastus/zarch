@@ -235,7 +235,9 @@ final class GamepadManager {
         let thrust = gp.rightShoulder.isPressed || gp.leftShoulder.isPressed || gp.buttonA.isPressed
         let fire = gp.rightTrigger.value > 0.15 || gp.buttonX.isPressed
         let missile = gp.leftTrigger.value > 0.15 || gp.buttonB.isPressed || gp.buttonY.isPressed
-        let confirm = gp.buttonA.isPressed || gp.rightShoulder.isPressed || gp.leftShoulder.isPressed || gp.rightTrigger.value > 0.45
+        let confirm = thrust || fire || missile || pauseNow || touchNow ||
+                      gp.dpad.up.isPressed || gp.dpad.down.isPressed ||
+                      gp.dpad.left.isPressed || gp.dpad.right.isPressed
 
         if hasStick || thrust || fire || missile || pauseNow || hdNow || demoNow {
             activeForFlight = true
