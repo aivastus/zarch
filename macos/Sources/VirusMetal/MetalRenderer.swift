@@ -1024,7 +1024,8 @@ final class MetalRenderer {
 
         let aspect = Float(max(viewportSize.width, 1) / max(viewportSize.height, 1))
         let viewProj = makeVirusProjection(aspect: aspect)
-        let a = game.paused ? 1.0 : alpha
+        let worldFrozen = game.paused || game.mode == .waveClear || game.mode == .gameOver
+        let a: Float = worldFrozen ? 1.0 : alpha
         let timeSec = (Float(game.frame) + a) / 25.0
 
         let camXf = lerpWrap16(game.prevCamX, game.camX, a)

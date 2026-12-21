@@ -468,6 +468,7 @@ final class VirusGameEngine {
             if lives > 0 { lives -= 1 }
             if lives == 0 {
                 audio.stopAll()
+                freezeInterpolationSnapshot()
                 mode = .gameOver
                 modeTimer = 0
                 paletteIndex = 3
@@ -487,9 +488,27 @@ final class VirusGameEngine {
         return true
     }
 
+    private func freezeInterpolationSnapshot() {
+        landerThrusting = false
+        prevLanderX = landerX; prevLanderY = landerY; prevLanderZ = landerZ
+        prevLanderPitch = landerPitch; prevLanderYaw = landerYaw
+        prevCamX = camX; prevCamY = camY; prevCamZ = camZ
+        for i in 0..<particles.count {
+            particles[i].prevX = particles[i].x
+            particles[i].prevY = particles[i].y
+            particles[i].prevZ = particles[i].z
+        }
+        for i in 0..<enemies.count {
+            enemies[i].prevX = enemies[i].x
+            enemies[i].prevY = enemies[i].y
+            enemies[i].prevZ = enemies[i].z
+        }
+    }
+
     private func beginWaveClear() {
         audio.stopAll()
         audio.playSfx(0x28); audio.playSfx(0x2B); audio.playSfx(0x2E)
+        freezeInterpolationSnapshot()
         wave += 1
         tallyInfected = terrain.countInfectedTiles()
         let total = terrain.totalLandEstimate
