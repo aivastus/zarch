@@ -60,6 +60,8 @@ async function boot() {
     canvas.addEventListener('mousedown', (e) => {
       e.preventDefault();
       unlockAudio();
+      touchModeActive = false;
+      gpModeActive = false;
       if (e.button === 0) lmb = true;
       else if (e.button === 2) rmb = true;
       else if (e.button === 1) midBtn = true;
@@ -102,9 +104,12 @@ async function boot() {
     // Multi-touch controls for iPhone / iPad browsers:
     // - Top-right & bottom-right corners: autocannon (ordinary shots)
     // - Top-left & bottom-left corners: homing missile
-    // - Center / elsewhere: steer pitch/yaw & thrust (simultaneous multi-touch supported!)
+    // - Center / elsewhere: floating virtual thumbstick + thruster with auto-level stabilization on release!
     const activeTouches = new Map();
+    let touchModeActive = false;
     let touchThrust = false, touchFire = false, touchMissile = false, touchStartPulse = false;
+    let touchTargetX = 0, touchTargetY = 0;
+    let touchSmoothX = 0, touchSmoothY = 0;
 
     function classifyTouchRole(clientX, clientY) {
       const rect = canvas.getBoundingClientRect();
@@ -120,16 +125,27 @@ async function boot() {
       touchThrust = false;
       touchFire = false;
       touchMissile = false;
+      let hasSteer = false;
       for (const info of activeTouches.values()) {
-        if (info.role === 'steer') touchThrust = true;
-        else if (info.role === 'fire') touchFire = true;
-        else if (info.role === 'missile') touchMissile = true;
+        if (info.role === 'steer') {
+          touchThrust = true;
+          hasSteer = true;
+        } else if (info.role === 'fire') {
+          touchFire = true;
+        } else if (info.role === 'missile') {
+          touchMissile = true;
+        }
+      }
+      if (!hasSteer) {
+        touchTargetX = 0;
+        touchTargetY = 0;
       }
     }
 
     canvas.addEventListener('touchstart', (e) => {
       e.preventDefault();
       unlockAudio();
+      touchModeActive = true;
       if (game.paused) {
         game.paused = false;
         return;
@@ -140,22 +156,48 @@ async function boot() {
       }
       for (const t of e.changedTouches) {
         const role = classifyTouchRole(t.clientX, t.clientY);
-        activeTouches.set(t.identifier, { role, x: t.clientX, y: t.clientY });
+        activeTouches.set(t.identifier, {
+          role,
+          originX: t.clientX,
+          originY: t.clientY,
+          x: t.clientX,
+          y: t.clientY,
+        });
       }
       syncTouchFlags();
     }, { passive: false });
 
     canvas.addEventListener('touchmove', (e) => {
       e.preventDefault();
+      const stickRadius = Math.max(54, Math.min(86, Math.min(window.innerWidth, window.innerHeight) * 0.16));
       for (const t of e.changedTouches) {
         const info = activeTouches.get(t.identifier);
         if (!info) continue;
-        if (info.role === 'steer') {
-          mouseAccX += (t.clientX - info.x) * 0.6;
-          mouseAccY += (t.clientY - info.y) * 0.6;
-        }
         info.x = t.clientX;
         info.y = t.clientY;
+        if (info.role === 'steer') {
+          let dx = t.clientX - info.originX;
+          let dy = -(t.clientY - info.originY); // +up matches PS5 thumbstick
+          const dist = Math.hypot(dx, dy);
+          // Floating origin follows thumb smoothly past stickRadius so reversing direction is instant
+          if (dist > stickRadius) {
+            const excess = dist - stickRadius;
+            info.originX += (dx / dist) * excess;
+            info.originY -= (dy / dist) * excess;
+            dx = t.clientX - info.originX;
+            dy = -(t.clientY - info.originY);
+          }
+          const rawMag = Math.min(1.0, Math.hypot(dx, dy) / stickRadius);
+          const dz = 0.10;
+          if (rawMag > dz) {
+            const s = ((rawMag - dz) / (1.0 - dz)) / Math.max(rawMag, 0.0001);
+            touchTargetX = (dx / stickRadius) * s;
+            touchTargetY = (dy / stickRadius) * s;
+          } else {
+            touchTargetX = 0;
+            touchTargetY = 0;
+          }
+        }
       }
     }, { passive: false });
 
@@ -226,6 +268,7 @@ async function boot() {
     // HTML5 Gamepad API (PS5 DualSense / Xbox controller with calibrated flight & low-pass smoothing)
     let gpSmoothX = 0, gpSmoothY = 0;
     let gpPrevPause = false, gpPrevCheat = false, gpPrevStart = false;
+    let gpModeActive = false;
 
     function pollGamepad() {
       const pads = navigator.getGamepads ? navigator.getGamepads() : [];
@@ -278,6 +321,11 @@ async function boot() {
       gpPrevCheat = cheatNow;
       gpPrevStart = startNow;
 
+      if (mag > dz || thrust || fire || missile || pauseNow || cheatNow || startNow) {
+        gpModeActive = true;
+        touchModeActive = false;
+      }
+
       return {
         active: true,
         stickX: gpSmoothX,
@@ -294,6 +342,24 @@ async function boot() {
       mouseAccY -= dy;
       const gp = pollGamepad();
       if (gp.active && (gp.thrust || gp.fire || gp.missile || gp.space)) unlockAudio();
+
+      // Smooth low-pass damping for touch virtual thumbstick (auto-levels cleanly to 0 when released!)
+      const touchHasTilt = Math.hypot(touchTargetX, touchTargetY) > 0.001;
+      const tAlpha = touchHasTilt ? 0.36 : 0.45;
+      touchSmoothX += (touchTargetX - touchSmoothX) * tAlpha;
+      touchSmoothY += (touchTargetY - touchSmoothY) * tAlpha;
+      if (Math.hypot(touchSmoothX, touchSmoothY) < 0.004) {
+        touchSmoothX = 0;
+        touchSmoothY = 0;
+      }
+
+      // Use auto-leveling stabilizer whenever playing on PS5/gamepad OR iPhone touch!
+      if (!gp.active) gpModeActive = false;
+      const useGamepadStabilizer = gp.active && gpModeActive;
+      const useTouchStabilizer = !useGamepadStabilizer && touchModeActive;
+      const stickX = useGamepadStabilizer ? (gp.stickX || 0) : (useTouchStabilizer ? touchSmoothX : 0);
+      const stickY = useGamepadStabilizer ? (gp.stickY || 0) : (useTouchStabilizer ? touchSmoothY : 0);
+
       const inp = {
         mouseDx: dx,
         mouseDy: dy,
@@ -309,9 +375,9 @@ async function boot() {
         keySpace: held.has('Space') || !!gp.space || touchStartPulse,
         keyDemo: demoEdge,
         keyKeyboardMode: kbdEdge,
-        gamepadActive: gp.active && (Math.hypot(gp.stickX, gp.stickY) > 0.02 || gp.thrust || gp.fire || gp.missile),
-        gamepadStickX: gp.stickX || 0,
-        gamepadStickY: gp.stickY || 0,
+        gamepadActive: useGamepadStabilizer || useTouchStabilizer,
+        gamepadStickX: stickX,
+        gamepadStickY: stickY,
       };
       demoEdge = false;
       kbdEdge = false;
