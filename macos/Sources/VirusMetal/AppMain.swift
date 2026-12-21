@@ -110,6 +110,9 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
                 if game.mode == .playing { game.demoMode.toggle() }
             case 40: // K
                 kbdEdge = true
+            case 4: // H: toggle 2026 HD High-Poly Metal vs Classic 1988
+                renderer.hdMode.toggle()
+                updateWindowTitle()
             case 9: // V: toggle GPU extended horizon vs classic 10x10
                 renderer.extendedHorizon.toggle()
                 updateWindowTitle()
@@ -135,9 +138,13 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
     }
 
     func updateWindowTitle() {
-        let h = renderer.extendedHorizon ? "40x40 GPU Horizon" : "Classic 10x10"
-        let l = renderer.zarchLighting ? "Zarch 3D Lit" : "Amiga Flat"
-        window?.title = "Virus (Zarch) — Metal 3D [\(h) · \(l)]"
+        if renderer.hdMode {
+            window?.title = "Virus (Zarch) — Metal 2026 HD [High-Poly PBR · Retina HUD · 4×MSAA]"
+        } else {
+            let h = renderer.extendedHorizon ? "36×36 Horizon" : "Classic 10×10"
+            let l = renderer.zarchLighting ? "Zarch 3D Lit" : "Amiga Flat"
+            window?.title = "Virus (Zarch) — Classic 1988 [\(h) · \(l)]"
+        }
     }
 
     private func consumeInput() -> InputState {
@@ -286,6 +293,8 @@ final class VirusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         // View menu
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
+        viewMenu.addItem(withTitle: "Toggle 2026 HD Remaster (H)", action: #selector(menuHDMode), keyEquivalent: "h")
+        viewMenu.addItem(NSMenuItem.separator())
         viewMenu.addItem(withTitle: "Toggle Extended 3D Horizon (V)", action: #selector(menuHorizon), keyEquivalent: "v")
         viewMenu.addItem(withTitle: "Toggle Zarch Directional Lighting (L)", action: #selector(menuLighting), keyEquivalent: "l")
         viewMenu.addItem(NSMenuItem.separator())
@@ -301,13 +310,14 @@ final class VirusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     @objc private func menuPause() { game.paused.toggle(); if game.paused { audio.stopAll() } }
     @objc private func menuMute() { audio.muted.toggle() }
     @objc private func menuMouse() { metalView.toggleMouseGrab() }
+    @objc private func menuHDMode() { renderer.hdMode.toggle(); metalView.updateWindowTitle() }
     @objc private func menuHorizon() { renderer.extendedHorizon.toggle(); metalView.updateWindowTitle() }
     @objc private func menuLighting() { renderer.zarchLighting.toggle(); metalView.updateWindowTitle() }
     @objc private func menuFullscreen() { window.toggleFullScreen(nil) }
 }
 
 /// Offscreen Metal 3D GPU verification render -> PNG file (used by CI/testing).
-func runHeadlessMetalRender(outPath: String, titleOnly: Bool, demo: Bool, frames: Int) throws {
+func runHeadlessMetalRender(outPath: String, titleOnly: Bool, demo: Bool, frames: Int, hdMode: Bool) throws {
     guard let device = MTLCreateSystemDefaultDevice() else {
         fatalError("No Metal GPU available.")
     }
@@ -322,6 +332,7 @@ func runHeadlessMetalRender(outPath: String, titleOnly: Bool, demo: Bool, frames
 
     let w = 1280, h = 960
     let renderer = try MetalRenderer(device: device, assets: assets, pixelFormat: .bgra8Unorm)
+    renderer.hdMode = hdMode
 
     let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
     msaaDesc.textureType = .type2DMultisample
@@ -388,12 +399,13 @@ struct VirusMetalApp {
             let outPath = args[idx + 1]
             let titleOnly = args.contains("--title")
             let demo = args.contains("--demo")
+            let hdMode = !args.contains("--classic")
             var frames = 2
             if let fIdx = args.firstIndex(of: "--frames"), fIdx + 1 < args.count, let f = Int(args[fIdx + 1]) {
                 frames = f
             }
             do {
-                try runHeadlessMetalRender(outPath: outPath, titleOnly: titleOnly, demo: demo, frames: frames)
+                try runHeadlessMetalRender(outPath: outPath, titleOnly: titleOnly, demo: demo, frames: frames, hdMode: hdMode)
                 return
             } catch {
                 fatalError("Headless Metal render failed: \(error)")

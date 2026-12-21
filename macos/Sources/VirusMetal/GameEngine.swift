@@ -133,6 +133,13 @@ final class VirusGameEngine {
     var landerAirborne = false
     var landerDead = false
     var landerKilledFlag = false
+    var landerThrusting = false
+
+    // Dynamic explosion point-light state for 2026 Metal PBR lighting
+    var flashLightX: Int16 = 0
+    var flashLightY: Int16 = 0
+    var flashLightZ: Int16 = 0
+    var flashLightIntensity: Float = 0.0
 
     // Camera + previous frame
     var camX: Int16 = 0x0400, camY: Int16 = 0x0200, camZ: Int16 = 0x0400
@@ -285,6 +292,8 @@ final class VirusGameEngine {
     }
 
     func stepFrame(_ inp: InputState) {
+        flashLightIntensity *= 0.82
+        if flashLightIntensity < 0.01 { flashLightIntensity = 0.0 }
         mouseX = max(1, min(255, mouseX &+ Int16(max(-64, min(64, inp.mouseDx)))))
         mouseY = max(1, min(255, mouseY &+ Int16(max(-64, min(64, inp.mouseDy)))))
         if inp.keyKeyboardMode { keyboardMode.toggle() }
@@ -550,8 +559,10 @@ final class VirusGameEngine {
         landerVy &-= landerVy >> 6
         landerVz &-= landerVz >> 6
 
+        landerThrusting = false
         if thrust {
             if fuel >= 3 {
+                landerThrusting = true
                 fuel -= 3
                 audio.playSfx(5); audio.playSfx(0x36)
                 let c1 = landerMat.col1High()
@@ -818,6 +829,7 @@ final class VirusGameEngine {
     }
 
     private func spawnBigExplosion(_ x: Int16, _ y: Int16, _ z: Int16) {
+        flashLightX = x; flashLightY = y; flashLightZ = z; flashLightIntensity = 1.0
         for _ in 0..<2 { spawnJitteredParticle(.debris3D, x, y, z, 0, -10, 0, 10, 30, 3) }
         for _ in 0..<30 { spawnJitteredParticle(.smoke, x, y, z, 0, -8, 0, 13, 10, 2) }
         for _ in 0..<40 { spawnJitteredParticle(.explosionEmber, x, y, z, 0, -10, 0, 10, 15, 2) }

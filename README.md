@@ -25,11 +25,13 @@ open macos/build/Virus.app
 
 ### Metal 3D Enhancements & Options
 
-- **`V`** (or **View → Toggle Extended 3D Horizon**): Switch between full 36×36 GPU horizon with atmospheric fog and classic 10×10 Amiga carpet.
-- **`L`** (or **View → Toggle Zarch Directional Lighting**): Switch between sunlit hemisphere 3D shading and pure flat Amiga palette colors.
+- **`H`** (or **View → Toggle 2026 HD Remaster**): Live-toggle between **2026 HD Metal** (52,000-triangle Catmull-Rom GPU terrain with stratified cliffs & animated PBR ocean waves, 16× subdivided 3D models with metallic/Fresnel/AO shading, dynamic thruster & explosion point lights, atmospheric twilight sky dome & starfield, soft radial volumetric glow particles, GPU edge-directed pixel-art title extrapolator, 256×256 relief radar with bold high-contrast tactical blips, and Retina CoreText HUD) and **Classic 1988** mode.
+- **`V`** (or **View → Toggle Extended 3D Horizon**): In Classic mode, switch between 36×36 GPU horizon and classic 10×10 Amiga carpet.
+- **`L`** (or **View → Toggle Zarch Directional Lighting**): In Classic mode, switch between sunlit hemisphere 3D shading and pure flat Amiga palette colors.
 - Offscreen Metal GPU verification render:
   ```bash
-  macos/build/Virus.app/Contents/MacOS/Virus --headless-png work/metal_demo.png --demo --frames 300
+  macos/build/Virus.app/Contents/MacOS/Virus --headless-png work/hd_demo.png --demo --frames 300
+  macos/build/Virus.app/Contents/MacOS/Virus --headless-png work/classic_demo.png --demo --frames 300 --classic
   ```
 
 ## Quick Start — Native Zig + SDL3 Port

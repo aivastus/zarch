@@ -9,6 +9,13 @@ struct Vertex3D {
     var color: SIMD4<Float>
 }
 
+struct ParticleVertexHD {
+    var pos: SIMD3<Float>
+    var uv: SIMD2<Float>
+    var color: SIMD4<Float>
+    var flags: SIMD2<Float> // x = glowSharpness (higher = tighter hot core), y = softSmoke (0 or 1)
+}
+
 struct Vertex2D {
     var pos: SIMD2<Float>
     var uv: SIMD2<Float>
@@ -19,7 +26,13 @@ struct Uniforms3D {
     var viewProj: simd_float4x4
     var sunDir: SIMD4<Float>
     var fogColor: SIMD4<Float>
-    var fogParams: SIMD4<Float> // x=start, y=end, z=lightingMix (0=flat, 1=lit), w=time
+    var fogParams: SIMD4<Float>     // x=start, y=end, z=lightingMix (0=flat, 1=lit), w=time
+    var thrusterPos: SIMD4<Float>   // xyz = camera-space pos, w = intensity (0..1)
+    var thrusterCol: SIMD4<Float>   // rgb = warm orange-white, w = radius
+    var flashPos: SIMD4<Float>      // xyz = camera-space pos, w = intensity (0..1)
+    var flashCol: SIMD4<Float>      // rgb = explosion amber, w = radius
+    var terrainInfo: SIMD4<Float>   // x = centerTx, y = centerTz, z = fracX, w = fracZ
+    var cameraInfo: SIMD4<Float>    // x = camY, y = padLimitTiles (9 or 10), z = aspect, w = paletteDim (1.0 or 0.7)
 }
 
 private let metalShaderSource = """
@@ -32,12 +45,555 @@ struct Vertex3D {
     float4 color;
 };
 
+struct HdTerrainGridVertex {
+    float2 tileOffset;
+    float2 lodInfo;
+};
+
+struct HdModelVertex {
+    float3 pos;
+    float3 normal;
+    float4 color;     // rgb = base color, a = AO
+    float4 matParams; // x = metallic, y = roughness, z = emissive, w = colorIdx
+};
+
+struct HdModelInstance {
+    float4x4 modelMatrix;
+    float4x4 normalMatrix;
+    float4 tintAndFlags;
+};
+
+struct ParticleVertexHD {
+    float3 pos;
+    float2 uv;
+    float4 color;
+    float2 flags;
+};
+
 struct Uniforms3D {
     float4x4 viewProj;
     float4 sunDir;
     float4 fogColor;
     float4 fogParams;
+    float4 thrusterPos;
+    float4 thrusterCol;
+    float4 flashPos;
+    float4 flashCol;
+    float4 terrainInfo;
+    float4 cameraInfo;
 };
+
+// ============================================================================
+// Utility Noise & Atmosphere Helpers
+// ============================================================================
+
+inline float hash21(float2 p) {
+    p = fract(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+inline float noise2D(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+inline float fbm2(float2 p) {
+    float v = 0.0;
+    v += 0.60 * noise2D(p);
+    v += 0.30 * noise2D(p * 2.13 + float2(7.3, 2.9));
+    v += 0.10 * noise2D(p * 4.41 + float2(1.7, 9.2));
+    return v;
+}
+
+inline float3 computePointLight(float3 worldCamPos, float3 N, float3 V, float3 lightPos, float3 lightCol, float intensity, float radius, float roughness) {
+    if (intensity <= 0.001) return float3(0.0);
+    float3 toL = lightPos - worldCamPos;
+    float dist = length(toL);
+    if (dist > radius) return float3(0.0);
+    float3 L = toL / max(dist, 0.001);
+    float atten = 1.0 - clamp(dist / radius, 0.0, 1.0);
+    atten = atten * atten * intensity;
+    float ndl = max(dot(N, L), 0.0);
+    float3 H = normalize(L + V);
+    float specPow = mix(10.0, 64.0, 1.0 - roughness);
+    float spec = pow(max(dot(N, H), 0.0), specPow) * 0.45;
+    return lightCol * (ndl + spec) * atten;
+}
+
+// ============================================================================
+// 1. 2026 HD Atmospheric Sky Dome (Horizon scatter, twilight, ringed planet, twinkling stars)
+// ============================================================================
+
+struct OutSky {
+    float4 pos [[position]];
+    float2 ndc;
+};
+
+vertex OutSky vertex_sky_hd(uint vid [[vertex_id]]) {
+    float2 pts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    OutSky out;
+    out.pos = float4(pts[vid], 0.9999, 1.0);
+    out.ndc = pts[vid];
+    return out;
+}
+
+fragment float4 fragment_sky_hd(OutSky in [[stage_in]],
+                                constant Uniforms3D& u [[buffer(1)]]) {
+    float aspect = max(u.cameraInfo.z, 0.5);
+    float t = u.fogParams.w;
+    // Horizon sits at ndc.y = +0.14
+    float h = clamp((in.ndc.y - 0.10) / 0.90, 0.0, 1.0);
+    float below = clamp((0.10 - in.ndc.y) * 4.0, 0.0, 1.0);
+
+    // Rich cosmic indigo zenith -> deep twilight sapphire -> subtle atmospheric horizon glow
+    float3 zenith = float3(0.012, 0.018, 0.055);
+    float3 midSky = float3(0.032, 0.062, 0.145);
+    float3 horizon = u.fogColor.rgb * 1.18 + float3(0.04, 0.035, 0.05);
+    float3 sky = mix(horizon, midSky, smoothstep(0.0, 0.32, h));
+    sky = mix(sky, zenith, smoothstep(0.24, 0.92, h));
+
+    // Warm sun-side atmospheric scatter near right horizon
+    float2 sunScreen = float2(0.58, 0.13);
+    float2 pAspect = float2(in.ndc.x * aspect, in.ndc.y);
+    float sunGlow = exp(-length(pAspect - float2(sunScreen.x * aspect, sunScreen.y)) * 2.4);
+    sky += float3(0.18, 0.11, 0.07) * sunGlow * (1.0 - below);
+
+    // Faint diagonal nebula / Milky Way dust band
+    float nebCoord = (in.ndc.x * 0.7 + in.ndc.y * 1.1) * 3.0 + u.terrainInfo.x * 0.0012;
+    float neb = fbm2(float2(nebCoord, in.ndc.y * 2.8 - in.ndc.x * 1.4));
+    float nebMask = smoothstep(0.15, 0.65, h) * smoothstep(0.42, 0.80, neb);
+    sky += float3(0.04, 0.055, 0.12) * nebMask;
+
+    // Crisp multi-layer twinkling procedural starfield (only above horizon)
+    if (h > 0.02) {
+        float camScroll = u.terrainInfo.x * 0.015;
+        for (int layer = 0; layer < 2; layer++) {
+            float scale = (layer == 0) ? 46.0 : 92.0;
+            float2 sc = float2((in.ndc.x * aspect + camScroll * (layer == 0 ? 0.35 : 0.18)) * scale, in.ndc.y * scale);
+            float2 cell = floor(sc);
+            float2 f = fract(sc) - 0.5;
+            float rnd = hash21(cell + float2(layer * 31.7, 17.3));
+            if (rnd > (layer == 0 ? 0.968 : 0.978)) {
+                float2 jitter = (float2(hash21(cell * 1.7 + 3.1), hash21(cell * 2.3 + 9.4)) - 0.5) * 0.65;
+                float d = length(f - jitter);
+                float twinkle = 0.72 + 0.28 * sin(t * (2.5 + rnd * 5.0) + rnd * 62.8);
+                float core = smoothstep(layer == 0 ? 0.11 : 0.08, 0.0, d) * twinkle;
+                float3 starTint = mix(float3(0.75, 0.88, 1.0), float3(1.0, 0.92, 0.76), fract(rnd * 37.0));
+                sky += starTint * core * smoothstep(0.02, 0.22, h) * (layer == 0 ? 1.05 : 0.75);
+            }
+        }
+    }
+
+    sky *= u.cameraInfo.w; // slight dim on non-playing palettes
+    return float4(sky, 1.0);
+}
+
+// ============================================================================
+// 2. 2026 HD High-Polygon Catmull-Rom GPU Terrain + Animated PBR Water & Virus Veins
+// ============================================================================
+
+inline float catmullRom(float p0, float p1, float p2, float p3, float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return 0.5 * ((2.0 * p1) +
+                  (-p0 + p2) * t +
+                  (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
+                  (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+}
+
+inline float sampleHeightRaw(texture2d<float> hTex, int tx, int tz) {
+    uint2 coord = uint2(uint(tx) & 255u, uint(tz) & 255u);
+    return hTex.read(coord).r;
+}
+
+inline float sampleHeightBicubic(texture2d<float> hTex, float tileX, float tileZ, float padLimit) {
+    // Keep launchpad plateau flat concrete with clean beveled transition at its edge
+    float wxWrap = fmod(fmod(tileX, 256.0) + 256.0, 256.0);
+    float wzWrap = fmod(fmod(tileZ, 256.0) + 256.0, 256.0);
+    float padMax = padLimit - 1.0; // Launchpad tiles 0..8 (world0) or 0..9 (world1/2)
+    bool insidePad = (wxWrap >= 0.0 && wxWrap <= padMax && wzWrap >= 0.0 && wzWrap <= padMax);
+    if (insidePad) {
+        return 1056.0; // Exact 0x0420 launchpad height
+    }
+
+    int ix = int(floor(tileX));
+    int iz = int(floor(tileZ));
+    float fx = tileX - float(ix);
+    float fz = tileZ - float(iz);
+
+    float rowVals[4];
+    for (int j = -1; j <= 2; j++) {
+        float c0 = sampleHeightRaw(hTex, ix - 1, iz + j);
+        float c1 = sampleHeightRaw(hTex, ix + 0, iz + j);
+        float c2 = sampleHeightRaw(hTex, ix + 1, iz + j);
+        float c3 = sampleHeightRaw(hTex, ix + 2, iz + j);
+        rowVals[j + 1] = catmullRom(c0, c1, c2, c3, fx);
+    }
+    float h = catmullRom(rowVals[0], rowVals[1], rowVals[2], rowVals[3], fz);
+    // Clamp gently to seaLevel (1376.0) so ocean stays level
+    return min(h, 1376.0);
+}
+
+struct OutTerrainHD {
+    float4 pos [[position]];
+    float3 camPos;
+    float3 normal;
+    float2 worldTile;
+    float worldHeight;
+    float padMask;
+};
+
+vertex OutTerrainHD vertex_terrain_hd(
+    const device HdTerrainGridVertex* verts [[buffer(0)]],
+    constant Uniforms3D& u [[buffer(1)]],
+    texture2d<float> heightTex [[texture(0)]],
+    uint vid [[vertex_id]]
+) {
+    HdTerrainGridVertex v = verts[vid];
+    float centerTx = u.terrainInfo.x;
+    float centerTz = u.terrainInfo.y;
+    float fracX = u.terrainInfo.z;
+    float fracZ = u.terrainInfo.w;
+    float camY = u.cameraInfo.x;
+    float padLimit = u.cameraInfo.y;
+    float t = u.fogParams.w;
+
+    float tileX = centerTx + v.tileOffset.x;
+    float tileZ = centerTz + v.tileOffset.y;
+
+    float h = sampleHeightBicubic(heightTex, tileX, tileZ, padLimit);
+
+    // Smooth continuous analytical-style gradient normal from bicubic heightfield
+    float eps = 0.22;
+    float hL = sampleHeightBicubic(heightTex, tileX - eps, tileZ, padLimit);
+    float hR = sampleHeightBicubic(heightTex, tileX + eps, tileZ, padLimit);
+    float hD = sampleHeightBicubic(heightTex, tileX, tileZ - eps, padLimit);
+    float hU = sampleHeightBicubic(heightTex, tileX, tileZ + eps, padLimit);
+
+    // Virus Y points DOWN, so upward normal has negative Y:
+    // tangentX = (2*eps*256, hR - hL, 0), tangentZ = (0, hU - hD, 2*eps*256)
+    // cross(tangentX, tangentZ) = (-(hR-hL)*span, +span*span, -(hU-hD)*span) -> negate for -Y up!
+    float span = 2.0 * eps * 256.0;
+    float3 N = normalize(float3(hR - hL, -span, hU - hD));
+
+    // Launchpad flat normal + mask
+    float wxWrap = fmod(fmod(tileX, 256.0) + 256.0, 256.0);
+    float wzWrap = fmod(fmod(tileZ, 256.0) + 256.0, 256.0);
+    float padMax = padLimit - 1.0;
+    float padMask = (wxWrap >= -0.02 && wxWrap <= padMax + 0.02 && wzWrap >= -0.02 && wzWrap <= padMax + 0.02) ? 1.0 : 0.0;
+    if (padMask > 0.5) {
+        N = float3(0.0, -1.0, 0.0);
+    } else {
+        // Prevent extreme black normal overhang right along the launchpad concrete retaining lip
+        float padNear = (wxWrap >= -0.35 && wxWrap <= padMax + 0.35 && wzWrap >= -0.35 && wzWrap <= padMax + 0.35) ? 1.0 : 0.0;
+        if (padNear > 0.5) {
+            N = normalize(mix(N, float3(0.0, -0.82, -0.57), 0.55));
+        }
+    }
+
+    // Animated 3D ocean waves on sea vertices (h >= 1374)
+    float finalH = h;
+    if (h >= 1374.5 && padMask < 0.5) {
+        float wx = tileX * 256.0;
+        float wz = tileZ * 256.0;
+        float wave = sin(wx * 0.011 + t * 2.1) * cos(wz * 0.009 - t * 1.6) * 4.5
+                   + sin((wx + wz) * 0.017 - t * 2.9) * 2.2;
+        finalH += wave;
+    }
+
+    float rx = v.tileOffset.x * 256.0 - fracX;
+    float rz = v.tileOffset.y * 256.0 - fracZ + 3584.0; // +0x0E00
+    float3 camPos = float3(rx, finalH - camY, rz);
+
+    OutTerrainHD out;
+    out.pos = u.viewProj * float4(camPos, 1.0);
+    out.camPos = camPos;
+    out.normal = N;
+    out.worldTile = float2(tileX, tileZ);
+    out.worldHeight = h;
+    out.padMask = padMask;
+    return out;
+}
+
+fragment float4 fragment_terrain_hd(
+    OutTerrainHD in [[stage_in]],
+    constant Uniforms3D& u [[buffer(1)]],
+    texture2d<float> metaTex [[texture(0)]],
+    texture2d<float> padTex [[texture(1)]]
+) {
+    constexpr sampler wrapLin(mag_filter::linear, min_filter::linear, address::repeat);
+    constexpr sampler wrapNear(mag_filter::nearest, min_filter::nearest, address::repeat);
+
+    float t = u.fogParams.w;
+    float2 uvWorld = in.worldTile / 256.0;
+    float4 metaLin = metaTex.sample(wrapLin, uvWorld);
+    float4 metaNear = metaTex.sample(wrapNear, uvWorld);
+
+    float3 N = normalize(in.normal);
+    float3 V = normalize(-in.camPos);
+    float3 L = normalize(u.sunDir.xyz);
+    float3 H = normalize(L + V);
+
+    float elev = 1376.0 - in.worldHeight; // >0 above sea, <=0 ocean
+    float wx = in.worldTile.x * 256.0;
+    float wz = in.worldTile.y * 256.0;
+
+    float3 albedo = float3(0.25, 0.55, 0.18);
+    float roughness = 0.72;
+    float metallic = 0.02;
+    float3 emissive = float3(0.0);
+
+    bool isPad = (in.padMask > 0.5);
+    bool isWater = (!isPad && elev <= 2.5);
+
+    if (isPad) {
+        // High-res concrete launchpad with crisp "H" markings & micro-tarmac grain
+        float2 padTile = fmod(fmod(in.worldTile, 256.0) + 256.0, 256.0);
+        float4 padCol = padTex.sample(wrapNear, (padTile + 0.001) / 16.0);
+        float grain = (fbm2(in.worldTile * 14.0) - 0.5) * 0.08;
+        // Subtle expansion-joint tile grid seams
+        float2 tileFrac = abs(fract(padTile) - 0.5);
+        float seam = smoothstep(0.475, 0.50, max(tileFrac.x, tileFrac.y));
+        albedo = clamp(padCol.rgb * (1.0 - seam * 0.22) + grain, 0.0, 1.0);
+        // White "H" paint gets slightly glossier sheen
+        bool isPaint = (padCol.r > 0.85 && padCol.g > 0.85 && padCol.b > 0.85);
+        roughness = isPaint ? 0.38 : 0.62;
+        metallic = isPaint ? 0.08 : 0.15;
+    } else if (isWater) {
+        // Animated 2026 PBR Ocean: multi-octave wave ripples, Fresnel sky reflection, sunlit glints!
+        float2 wPos = float2(wx, wz) * 0.015;
+        float r1 = noise2D(wPos * 1.4 + float2(t * 0.65, -t * 0.42));
+        float r2 = noise2D(wPos * 3.1 + float2(-t * 0.95, t * 0.78));
+        float r3 = noise2D(wPos * 6.8 + float2(t * 1.35, t * 1.15));
+        float3 rippleN = normalize(float3((r1 - 0.5) * 0.26 + (r2 - 0.5) * 0.18 + (r3 - 0.5) * 0.09,
+                                          -1.0,
+                                          (r2 - 0.5) * 0.26 - (r1 - 0.5) * 0.16 + (r3 - 0.5) * 0.09));
+        N = rippleN;
+
+        // Shallow turquoise near coast -> deep Virus royal sapphire offshore
+        float3 deepSea = float3(0.08, 0.16, 0.56);
+        float3 shallowSea = float3(0.14, 0.44, 0.68);
+        albedo = mix(deepSea, shallowSea, smoothstep(-1.5, 2.2, elev) * 0.65 + r1 * 0.12);
+
+        // Animated shoreline foam
+        float foamWave = sin(wx * 0.04 + wz * 0.03 - t * 3.5) * 0.5 + 0.5;
+        float foam = smoothstep(0.6, 2.4, elev) * smoothstep(0.25, 0.85, r2 + foamWave * 0.35);
+        albedo = mix(albedo, float3(0.86, 0.93, 1.0), foam * 0.72);
+
+        roughness = 0.12;
+        metallic = 0.22;
+
+        // Fresnel sky & twilight reflection on water
+        float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
+        float3 skyRefl = mix(u.fogColor.rgb * 1.5, float3(0.32, 0.48, 0.82), 0.55);
+        emissive += skyRefl * fresnel * 0.75;
+        // Crisp sunlit specular water glints
+        float waterSpec = pow(max(dot(N, H), 0.0), 110.0);
+        emissive += float3(1.0, 0.94, 0.80) * waterSpec * 0.85;
+    } else {
+        // Rich procedural 2026 Virus landscape preserving iconic emerald/gold/ochre/alpine palette!
+        float macro = fbm2(in.worldTile * 0.65);
+        float detail = fbm2(in.worldTile * 4.5);
+        float micro = noise2D(in.worldTile * 18.0);
+        float slope = 1.0 - clamp(-N.y, 0.0, 1.0); // 0 = flat, 1 = vertical cliff
+
+        float3 sandCol   = float3(0.84, 0.76, 0.28); // Iconic golden Virus beach
+        float3 meadowCol = float3(0.18, 0.64, 0.20); // Vibrant lush emerald grass
+        float3 highland  = float3(0.68, 0.50, 0.16); // Warm ochre/terracotta hills
+        float3 alpineCol = float3(0.36, 0.48, 0.22); // Deep mountain pine-olive
+        float3 cliffCol  = float3(0.34, 0.32, 0.28); // Rugged slate cliff rock
+
+        // Smooth elevation bands echoing Virus's height-banded land palette
+        float3 land = mix(sandCol, meadowCol, smoothstep(14.0, 88.0, elev));
+        float bandWave = sin(elev * 0.032 + macro * 2.5) * 0.5 + 0.5;
+        land = mix(land, highland, smoothstep(115.0, 290.0, elev) * (0.35 + 0.65 * bandWave));
+        land = mix(land, alpineCol, smoothstep(280.0, 480.0, elev));
+
+        // Preserve subtle Virus checkerboard terrain rhythm for nostalgic clarity while staying organic
+        float checker = fmod(floor(in.worldTile.x) + floor(in.worldTile.y), 2.0);
+        land *= (0.94 + 0.08 * checker);
+
+        // Rocky strata on steep slopes
+        float rockBlend = smoothstep(0.16, 0.42, slope);
+        float strata = 0.88 + 0.22 * sin(elev * 0.16 + detail * 4.0);
+        land = mix(land, cliffCol * strata, rockBlend);
+
+        // Organic micro-texture grain (grass / soil / sand)
+        land *= (0.86 + 0.26 * detail + (micro - 0.5) * 0.09);
+
+        // Perturb surface normal gently for crisp rock/grass micro-relief
+        float3 bump = float3((detail - 0.5) * 0.16, 0.0, (micro - 0.5) * 0.16);
+        N = normalize(N + bump);
+
+        albedo = clamp(land, 0.0, 1.0);
+        roughness = mix(0.80, 0.62, rockBlend);
+    }
+
+    // Pulsing bioluminescent Virus Infection (smooth organic tendrils spreading across infected tiles!)
+    float infect = max(metaLin.g, metaNear.g * 0.55);
+    if (infect > 0.04 && !isWater) {
+        float vein = sin(wx * 0.032 + sin(wz * 0.025 + t) * 2.4 - t * 2.6) * 0.5 + 0.5;
+        float pulse = 0.72 + 0.28 * sin(t * 4.2 + (wx + wz) * 0.01);
+        float3 virusBase = float3(0.68, 0.05, 0.16);
+        float3 virusGlow = float3(1.0, 0.16, 0.42);
+        float infMask = smoothstep(0.08, 0.72, infect);
+        albedo = mix(albedo, mix(virusBase, virusGlow, vein * 0.65), infMask);
+        emissive += virusGlow * pow(vein, 3.0) * infMask * pulse * 0.55;
+        roughness = mix(roughness, 0.28, infMask);
+    }
+
+    // Main Sunlight + Hemisphere Ambient GI + Specular
+    float ndl = max(dot(N, L), 0.0);
+    float hemi = clamp(-N.y * 0.5 + 0.5, 0.0, 1.0);
+    float3 ambient = mix(float3(0.10, 0.11, 0.16), float3(0.28, 0.34, 0.48), hemi);
+    float3 sunLight = float3(1.04, 0.98, 0.88) * ndl;
+
+    float specPow = mix(12.0, 88.0, 1.0 - roughness);
+    float specAmt = pow(max(dot(N, H), 0.0), specPow) * mix(0.12, 0.65, metallic);
+    float3 specCol = mix(float3(1.0), albedo, metallic) * specAmt;
+
+    // Dynamic real-time point lights (Lander Thruster Flame + Explosion Flash!)
+    float3 dynLight = computePointLight(in.camPos, N, V, u.thrusterPos.xyz, u.thrusterCol.rgb, u.thrusterPos.w, u.thrusterCol.w, roughness);
+    dynLight += computePointLight(in.camPos, N, V, u.flashPos.xyz, u.flashCol.rgb, u.flashPos.w, u.flashCol.w, roughness);
+
+    float3 lit = albedo * (ambient + sunLight + dynLight) + specCol + emissive;
+    lit *= u.cameraInfo.w;
+
+    // Smooth atmospheric perspective fog blending seamlessly into the twilight sky dome
+    float dist = length(in.camPos);
+    float f = clamp((dist - u.fogParams.x) / max(u.fogParams.y - u.fogParams.x, 1.0), 0.0, 1.0);
+    float3 fogCol = u.fogColor.rgb * u.cameraInfo.w;
+    float3 finalRgb = mix(lit, fogCol, f * f);
+
+    return float4(clamp(finalRgb, 0.0, 1.0), 1.0);
+}
+
+// ============================================================================
+// 3. 2026 HD Subdivided 3D Models (PBR Metallic, Fresnel Rim, AO, Dynamic Lights)
+// ============================================================================
+
+struct OutModelHD {
+    float4 pos [[position]];
+    float3 camPos;
+    float3 normal;
+    float4 color;     // rgb = albedo, a = AO
+    float4 matParams; // x = metallic, y = roughness, z = emissive
+};
+
+vertex OutModelHD vertex_model_hd(
+    const device HdModelVertex* verts [[buffer(0)]],
+    constant Uniforms3D& u [[buffer(1)]],
+    constant HdModelInstance& inst [[buffer(2)]],
+    uint vid [[vertex_id]]
+) {
+    HdModelVertex v = verts[vid];
+    float4 camP = inst.modelMatrix * float4(v.pos, 1.0);
+    float3 N = normalize((inst.normalMatrix * float4(v.normal, 0.0)).xyz);
+
+    OutModelHD out;
+    out.pos = u.viewProj * camP;
+    out.camPos = camP.xyz;
+    out.normal = N;
+    out.color = float4(v.color.rgb * inst.tintAndFlags.rgb, v.color.a);
+    out.matParams = v.matParams;
+    return out;
+}
+
+fragment float4 fragment_model_hd(
+    OutModelHD in [[stage_in]],
+    constant Uniforms3D& u [[buffer(1)]]
+) {
+    float3 N = normalize(in.normal);
+    float3 V = normalize(-in.camPos);
+    // Double-sided safety for thin fronds / open hulls
+    if (dot(N, V) < 0.0 && in.matParams.x < 0.20) {
+        N = -N;
+    }
+
+    float3 L = normalize(u.sunDir.xyz);
+    float3 H = normalize(L + V);
+
+    float3 albedo = in.color.rgb;
+    float ao = in.color.a;
+    float metallic = in.matParams.x;
+    float roughness = in.matParams.y;
+    float emissiveAmt = in.matParams.z;
+
+    // Sun diffuse + cool sky/warm ground hemisphere GI
+    float ndl = max(dot(N, L), 0.0);
+    float hemi = clamp(-N.y * 0.5 + 0.5, 0.0, 1.0);
+    float3 ambient = mix(float3(0.14, 0.15, 0.22), float3(0.38, 0.44, 0.56), hemi) * ao;
+    float3 sunLight = float3(1.12, 1.05, 0.94) * ndl;
+
+    // Crisp metallic specular highlight
+    float specPow = mix(10.0, 96.0, 1.0 - roughness);
+    float spec = pow(max(dot(N, H), 0.0), specPow) * mix(0.18, 1.15, metallic);
+    float3 specCol = mix(float3(1.0), albedo * 1.15 + 0.2, metallic) * spec;
+
+    // Subtle sci-fi Fresnel rim lighting (makes Lander, Rockets, & Enemies pop crisply!)
+    float rim = pow(1.0 - max(dot(N, V), 0.0), 3.2) * mix(0.15, 0.58, metallic);
+    float3 rimCol = mix(float3(0.35, 0.62, 1.0), albedo + 0.25, 0.45) * rim;
+
+    // Dynamic Thruster & Explosion point lights
+    float3 dynLight = computePointLight(in.camPos, N, V, u.thrusterPos.xyz, u.thrusterCol.rgb, u.thrusterPos.w, u.thrusterCol.w, roughness);
+    dynLight += computePointLight(in.camPos, N, V, u.flashPos.xyz, u.flashCol.rgb, u.flashPos.w, u.flashCol.w, roughness);
+
+    // Subtle metallic sky reflection tint
+    float3 skyEnv = mix(float3(0.08, 0.12, 0.24), float3(0.32, 0.48, 0.72), hemi) * metallic * 0.35 * ao;
+
+    float3 lit = albedo * (ambient + sunLight + dynLight) + specCol + rimCol + skyEnv + albedo * emissiveAmt;
+    lit *= u.cameraInfo.w;
+
+    float dist = length(in.camPos);
+    float f = clamp((dist - u.fogParams.x) / max(u.fogParams.y - u.fogParams.x, 1.0), 0.0, 1.0);
+    float3 finalRgb = mix(lit, u.fogColor.rgb * u.cameraInfo.w, f * f);
+    return float4(clamp(finalRgb, 0.0, 1.0), 1.0);
+}
+
+// ============================================================================
+// 4. 2026 HD Soft Volumetric Radial Glow Particles
+// ============================================================================
+
+struct OutParticleHD {
+    float4 pos [[position]];
+    float2 uv;
+    float4 color;
+    float2 flags;
+};
+
+vertex OutParticleHD vertex_particle_hd(
+    const device ParticleVertexHD* verts [[buffer(0)]],
+    constant Uniforms3D& u [[buffer(1)]],
+    uint vid [[vertex_id]]
+) {
+    ParticleVertexHD v = verts[vid];
+    OutParticleHD out;
+    out.pos = u.viewProj * float4(v.pos, 1.0);
+    out.uv = v.uv;
+    out.color = v.color;
+    out.flags = v.flags;
+    return out;
+}
+
+fragment float4 fragment_particle_hd(OutParticleHD in [[stage_in]]) {
+    float r2 = dot(in.uv, in.uv);
+    if (r2 > 1.0) discard_fragment();
+    float glow = exp(-r2 * in.flags.x) * (1.0 - r2);
+    float core = exp(-r2 * 10.0) * (1.0 - in.flags.y);
+    float3 rgb = mix(in.color.rgb, float3(1.0, 0.98, 0.90), core * 0.72);
+    return float4(rgb, clamp(glow * in.color.a, 0.0, 1.0));
+}
+
+// ============================================================================
+// 5. Classic 1988 Shaders (preserved for live `H` toggle & ground shadows)
+// ============================================================================
 
 struct Out3D {
     float4 pos [[position]];
@@ -51,14 +607,11 @@ vertex Out3D vertex_3d(const device Vertex3D* verts [[buffer(0)]],
     Vertex3D v = verts[vid];
     Out3D out;
     out.pos = u.viewProj * float4(v.pos, 1.0);
-    out.depth = v.pos.z;
 
     float3 n = normalize(v.normal);
     float ndl = max(dot(n, normalize(u.sunDir.xyz)), 0.0);
-    // Warm sunlit diffuse + cool sky/ground ambient hemisphere (Zarch-inspired lighting)
     float hemi = mix(0.55, 1.0, clamp(-n.y * 0.5 + 0.5, 0.0, 1.0));
     float shade = mix(1.0, clamp(0.42 * hemi + 0.72 * ndl, 0.28, 1.25), u.fogParams.z);
-    // Unlit emissive pass when normal is zero (particles, shadows) or sentinel z < -1.5 (un-fogged stars)
     bool isStar = (v.normal.z < -1.5);
     bool unlit = isStar || (length(v.normal) < 0.01);
     out.depth = isStar ? 0.0 : v.pos.z;
@@ -75,6 +628,10 @@ fragment float4 fragment_3d(Out3D in [[stage_in]],
     float3 rgb = mix(in.color.rgb, u.fogColor.rgb, f * f);
     return float4(rgb, in.color.a);
 }
+
+// ============================================================================
+// 6. 2D Overlays + GPU Edge-Directed Pixel-Art Extrapolator (Title Screen HD!)
+// ============================================================================
 
 struct Vertex2D {
     float2 pos;
@@ -107,6 +664,91 @@ fragment float4 fragment_2d_tex(Out2D in [[stage_in]],
     constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
     return tex.sample(s, in.uv) * in.color;
 }
+
+fragment float4 fragment_2d_tex_linear(Out2D in [[stage_in]],
+                                       texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    return tex.sample(s, in.uv) * in.color;
+}
+
+// Real-time GPU Edge-Directed Pixel-Art Vector Extrapolator (ScaleFX / xBR-inspired)
+// Turns the original 320x200 Amiga Title Screen into crisp, anti-aliased high-res slopes & curves!
+inline float colorDist(float3 a, float3 b) {
+    float3 d = a - b;
+    return dot(d, d);
+}
+
+inline float3 fetchTexel(texture2d<float> tex, int2 base, int2 dims, int dx, int dy) {
+    int2 c = clamp(base + int2(dx, dy), int2(0), dims - 1);
+    return tex.read(uint2(c)).rgb;
+}
+
+fragment float4 fragment_title_hd(Out2D in [[stage_in]],
+                                  texture2d<float> tex [[texture(0)]]) {
+    int2 idims = int2(tex.get_width(), tex.get_height());
+    float2 dims = float2(idims);
+    float2 pos = in.uv * dims - 0.5;
+    float2 f = fract(pos); // sub-pixel position inside source texel [0..1]
+    int2 base = int2(floor(pos));
+
+    // Sample 3x3 neighborhood:
+    // A B C
+    // D E F
+    // G H I
+    float3 A = fetchTexel(tex, base, idims, -1, -1), B = fetchTexel(tex, base, idims, 0, -1), C = fetchTexel(tex, base, idims, 1, -1);
+    float3 D = fetchTexel(tex, base, idims, -1,  0), E = fetchTexel(tex, base, idims, 0,  0), F = fetchTexel(tex, base, idims, 1,  0);
+    float3 G = fetchTexel(tex, base, idims, -1,  1), H = fetchTexel(tex, base, idims, 0,  1), I = fetchTexel(tex, base, idims, 1,  1);
+    (void)A; (void)C; (void)G; (void)I;
+
+    float3 outCol = E;
+    const float eqThresh = 0.045;
+
+    // Determine which quadrant of pixel E we are in (TL, TR, BL, BR)
+    // and smoothly reconstruct crisp 45-degree diagonal edges (EPX/xBR style) with sub-pixel AA!
+    if (f.x < 0.5 && f.y < 0.5) {
+        // Top-Left corner: check diagonal B <-> D
+        if (colorDist(B, D) < eqThresh && colorDist(B, E) > eqThresh && colorDist(D, E) > eqThresh && colorDist(B, F) > eqThresh && colorDist(D, H) > eqThresh) {
+            float diag = (0.5 - f.x) + (0.5 - f.y); // >0.5 across diagonal
+            float w = smoothstep(0.42, 0.58, diag);
+            outCol = mix(E, 0.5 * (B + D), w);
+        }
+    } else if (f.x >= 0.5 && f.y < 0.5) {
+        // Top-Right corner: check diagonal B <-> F
+        if (colorDist(B, F) < eqThresh && colorDist(B, E) > eqThresh && colorDist(F, E) > eqThresh && colorDist(B, D) > eqThresh && colorDist(F, H) > eqThresh) {
+            float diag = (f.x - 0.5) + (0.5 - f.y);
+            float w = smoothstep(0.42, 0.58, diag);
+            outCol = mix(E, 0.5 * (B + F), w);
+        }
+    } else if (f.x < 0.5 && f.y >= 0.5) {
+        // Bottom-Left corner: check diagonal H <-> D
+        if (colorDist(H, D) < eqThresh && colorDist(H, E) > eqThresh && colorDist(D, E) > eqThresh && colorDist(H, F) > eqThresh && colorDist(D, B) > eqThresh) {
+            float diag = (0.5 - f.x) + (f.y - 0.5);
+            float w = smoothstep(0.42, 0.58, diag);
+            outCol = mix(E, 0.5 * (H + D), w);
+        }
+    } else {
+        // Bottom-Right corner: check diagonal H <-> F
+        if (colorDist(H, F) < eqThresh && colorDist(H, E) > eqThresh && colorDist(F, E) > eqThresh && colorDist(H, D) > eqThresh && colorDist(F, B) > eqThresh) {
+            float diag = (f.x - 0.5) + (f.y - 0.5);
+            float w = smoothstep(0.42, 0.58, diag);
+            outCol = mix(E, 0.5 * (H + F), w);
+        }
+    }
+
+    // Also soften gentle horizontal/vertical gradient transitions slightly while preserving sharp edges
+    float3 hNeighbor = (f.x < 0.5) ? D : F;
+    float3 vNeighbor = (f.y < 0.5) ? B : H;
+    float hx = abs(f.x - 0.5);
+    float hy = abs(f.y - 0.5);
+    if (colorDist(E, hNeighbor) < 0.14) {
+        outCol = mix(outCol, hNeighbor, smoothstep(0.25, 0.5, hx) * 0.35);
+    }
+    if (colorDist(E, vNeighbor) < 0.14) {
+        outCol = mix(outCol, vNeighbor, smoothstep(0.25, 0.5, hy) * 0.35);
+    }
+
+    return float4(outCol, 1.0) * in.color;
+}
 """
 
 final class MetalRenderer {
@@ -114,30 +756,62 @@ final class MetalRenderer {
     let commandQueue: MTLCommandQueue
     let assets: VirusAssets
 
+    // 2026 HD Pipelines
+    let pipelineSkyHD: MTLRenderPipelineState
+    let pipelineTerrainHD: MTLRenderPipelineState
+    let pipelineModelHD: MTLRenderPipelineState
+    let pipelineParticleAddHD: MTLRenderPipelineState
+    let pipelineParticleAlphaHD: MTLRenderPipelineState
+    let pipelineTitleHD: MTLRenderPipelineState
+    let pipeline2DTexLinear: MTLRenderPipelineState
+
+    // Classic & Shared Pipelines
     let pipeline3DOpaque: MTLRenderPipelineState
     let pipeline3DAlpha: MTLRenderPipelineState
     let pipeline2DSolid: MTLRenderPipelineState
     let pipeline2DTex: MTLRenderPipelineState
+
     let depthStateOpaque: MTLDepthStencilState
     let depthStateAlpha: MTLDepthStencilState
     let depthState2D: MTLDepthStencilState
 
+    // Classic & HD Textures
     let titleTexture: MTLTexture
     let radarTexture: MTLTexture
+    let radarTextureHD: MTLTexture
     let fontTexture: MTLTexture
-    var radarRgba = [UInt32](repeating: 0xFF00_0000, count: 64 * 64)
+    let retinaFont: RetinaFontAtlas
 
-    // Dynamic vertex batches (pre-reserved to avoid per-frame allocations)
+    // GPU Terrain Data Textures + Static Multi-LOD Mesh
+    let terrainHeightTex: MTLTexture     // 256x256 r32Float
+    let terrainMetaTex: MTLTexture       // 256x256 rgba8Unorm (G = infected)
+    let launchpadTex: MTLTexture         // 16x16 rgba8Unorm (exact "H" tarmac map)
+    let hdTerrainBuf: MTLBuffer
+    let hdTerrainVertexCount: Int
+    var uploadedWorldId: Int = -1
+    var terrainMetaBytes = [UInt8](repeating: 0, count: 256 * 256 * 4)
+
+    // Pre-subdivided High-Polygon 3D Models (all 43)
+    let hdModels: [HdModelMesh]
+
+    var radarRgba = [UInt32](repeating: 0xFF00_0000, count: 64 * 64)
+    var radarRgbaHD = [UInt32](repeating: 0xFF00_0000, count: 256 * 256)
+
+    // Dynamic vertex batches
     var vertsOpaque: [Vertex3D] = []
     var vertsShadow: [Vertex3D] = []
+    var vertsParticlesAdd: [ParticleVertexHD] = []
+    var vertsParticlesAlpha: [ParticleVertexHD] = []
     var verts2DSolid: [Vertex2D] = []
     var verts2DFont: [Vertex2D] = []
+    var verts2DRetinaFont: [Vertex2D] = []
 
-    // Persistent 3D night-sky starfield
+    // Persistent 3D night-sky starfield (Classic mode)
     var stars: [(pos: SIMD3<Float>, size: Float, col: SIMD4<Float>)] = []
 
-    // User-toggleable hardware 3D enhancements
-    var extendedHorizon: Bool = true   // V: 36x36 GPU horizon vs Classic 10x10 carpet
+    // User-toggleable hardware 3D modes
+    var hdMode: Bool = true            // H: 2026 HD High-Poly Metal + PBR + Retina HUD vs 1988 Classic
+    var extendedHorizon: Bool = true   // V: Extended GPU horizon vs Classic 10x10 carpet
     var zarchLighting: Bool = true     // L: Directional 3D lighting vs Pure Amiga flat
     let sampleCount: Int = 4
 
@@ -153,53 +827,48 @@ final class MetalRenderer {
         let v2 = lib.makeFunction(name: "vertex_2d")!
         let f2s = lib.makeFunction(name: "fragment_2d_solid")!
         let f2t = lib.makeFunction(name: "fragment_2d_tex")!
+        let f2tl = lib.makeFunction(name: "fragment_2d_tex_linear")!
+        let fTitleHD = lib.makeFunction(name: "fragment_title_hd")!
+        let vSky = lib.makeFunction(name: "vertex_sky_hd")!
+        let fSky = lib.makeFunction(name: "fragment_sky_hd")!
+        let vTerr = lib.makeFunction(name: "vertex_terrain_hd")!
+        let fTerr = lib.makeFunction(name: "fragment_terrain_hd")!
+        let vMod = lib.makeFunction(name: "vertex_model_hd")!
+        let fMod = lib.makeFunction(name: "fragment_model_hd")!
+        let vPart = lib.makeFunction(name: "vertex_particle_hd")!
+        let fPart = lib.makeFunction(name: "fragment_particle_hd")!
 
-        // 3D Opaque pipeline (4x MSAA + Depth)
-        let d3 = MTLRenderPipelineDescriptor()
-        d3.vertexFunction = v3
-        d3.fragmentFunction = f3
-        d3.colorAttachments[0].pixelFormat = pixelFormat
-        d3.depthAttachmentPixelFormat = .depth32Float
-        d3.rasterSampleCount = sampleCount
-        pipeline3DOpaque = try device.makeRenderPipelineState(descriptor: d3)
+        // Helper for creating MSAA pipelines
+        let msaaCount = 4
+        func makePipe(_ vf: MTLFunction, _ ff: MTLFunction, blend: Bool = false, additive: Bool = false) throws -> MTLRenderPipelineState {
+            let d = MTLRenderPipelineDescriptor()
+            d.vertexFunction = vf
+            d.fragmentFunction = ff
+            d.colorAttachments[0].pixelFormat = pixelFormat
+            d.depthAttachmentPixelFormat = .depth32Float
+            d.rasterSampleCount = msaaCount
+            if blend {
+                d.colorAttachments[0].isBlendingEnabled = true
+                d.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+                d.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+                d.colorAttachments[0].sourceAlphaBlendFactor = .one
+                d.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            }
+            return try device.makeRenderPipelineState(descriptor: d)
+        }
 
-        // 3D Alpha-blended pipeline (shadows, glow particles)
-        let d3a = MTLRenderPipelineDescriptor()
-        d3a.vertexFunction = v3
-        d3a.fragmentFunction = f3
-        d3a.colorAttachments[0].pixelFormat = pixelFormat
-        d3a.colorAttachments[0].isBlendingEnabled = true
-        d3a.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        d3a.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        d3a.colorAttachments[0].sourceAlphaBlendFactor = .one
-        d3a.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        d3a.depthAttachmentPixelFormat = .depth32Float
-        d3a.rasterSampleCount = sampleCount
-        pipeline3DAlpha = try device.makeRenderPipelineState(descriptor: d3a)
+        pipelineSkyHD = try makePipe(vSky, fSky, blend: false)
+        pipelineTerrainHD = try makePipe(vTerr, fTerr, blend: false)
+        pipelineModelHD = try makePipe(vMod, fMod, blend: false)
+        pipelineParticleAddHD = try makePipe(vPart, fPart, blend: true, additive: true)
+        pipelineParticleAlphaHD = try makePipe(vPart, fPart, blend: true, additive: false)
+        pipelineTitleHD = try makePipe(v2, fTitleHD, blend: true)
+        pipeline2DTexLinear = try makePipe(v2, f2tl, blend: true)
 
-        // 2D Solid overlay pipeline
-        let d2s = MTLRenderPipelineDescriptor()
-        d2s.vertexFunction = v2
-        d2s.fragmentFunction = f2s
-        d2s.colorAttachments[0].pixelFormat = pixelFormat
-        d2s.colorAttachments[0].isBlendingEnabled = true
-        d2s.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        d2s.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        d2s.depthAttachmentPixelFormat = .depth32Float
-        d2s.rasterSampleCount = sampleCount
-        pipeline2DSolid = try device.makeRenderPipelineState(descriptor: d2s)
-
-        // 2D Textured overlay pipeline (Title screen, Radar, Bitmap Font Atlas)
-        let d2t = MTLRenderPipelineDescriptor()
-        d2t.vertexFunction = v2
-        d2t.fragmentFunction = f2t
-        d2t.colorAttachments[0].pixelFormat = pixelFormat
-        d2t.colorAttachments[0].isBlendingEnabled = true
-        d2t.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        d2t.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        d2t.depthAttachmentPixelFormat = .depth32Float
-        d2t.rasterSampleCount = sampleCount
-        pipeline2DTex = try device.makeRenderPipelineState(descriptor: d2t)
+        pipeline3DOpaque = try makePipe(v3, f3, blend: false)
+        pipeline3DAlpha = try makePipe(v3, f3, blend: true)
+        pipeline2DSolid = try makePipe(v2, f2s, blend: true)
+        pipeline2DTex = try makePipe(v2, f2t, blend: true)
 
         let dsOp = MTLDepthStencilDescriptor()
         dsOp.depthCompareFunction = .lessEqual
@@ -216,7 +885,7 @@ final class MetalRenderer {
         ds2d.isDepthWriteEnabled = false
         depthState2D = device.makeDepthStencilState(descriptor: ds2d)!
 
-        // Create Title Screen texture (320x200 RGBA8)
+        // Title Screen texture (320x200 RGBA8)
         let titleDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 320, height: 200, mipmapped: false)
         let tTex = device.makeTexture(descriptor: titleDesc)!
         var titleRgba = [UInt32](repeating: 0xFF00_0000, count: 320 * 200)
@@ -227,13 +896,12 @@ final class MetalRenderer {
         }
         titleTexture = tTex
 
-        // Create Radar texture (64x64 RGBA8)
-        let radarDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 64, height: 64, mipmapped: false)
-        radarTexture = device.makeTexture(descriptor: radarDesc)!
+        // Classic 64x64 Radar & 2026 HD 256x256 Radar textures
+        radarTexture = device.makeTexture(descriptor: MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 64, height: 64, mipmapped: false))!
+        radarTextureHD = device.makeTexture(descriptor: MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 256, height: 256, mipmapped: false))!
 
-        // Create Font Atlas texture (16x8 grid of 8x9 glyphs -> 128x72 RGBA8 white-alpha mask)
-        let fontDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 128, height: 72, mipmapped: false)
-        let fTex = device.makeTexture(descriptor: fontDesc)!
+        // Classic Font Atlas texture (128x72)
+        let fTex = device.makeTexture(descriptor: MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 128, height: 72, mipmapped: false))!
         var fontRgba = [UInt32](repeating: 0, count: 128 * 72)
         for g in 0..<108 {
             let gx = (g % 16) * 8
@@ -252,12 +920,42 @@ final class MetalRenderer {
         }
         fontTexture = fTex
 
+        // 2026 Retina High-DPI Font Atlas (1024x384)
+        retinaFont = RetinaFontAtlas(device: device)
+
+        // GPU Terrain Textures (256x256 r32Float heights, 256x256 rgba8 meta, 16x16 launchpad colors)
+        terrainHeightTex = device.makeTexture(descriptor: MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 256, height: 256, mipmapped: false))!
+        terrainMetaTex = device.makeTexture(descriptor: MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 256, height: 256, mipmapped: false))!
+
+        let padTex = device.makeTexture(descriptor: MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 16, height: 16, mipmapped: false))!
+        var padRgba = [UInt32](repeating: 0xFF80_8080, count: 16 * 16)
+        for tz in 0..<16 {
+            for tx in 0..<16 {
+                let idx = min(tz * 8 + tx, assets.launchpadMap.count - 1)
+                let colIdx = assets.launchpadMap[idx]
+                padRgba[tz * 16 + tx] = pal0[Int(colIdx & 15)]
+            }
+        }
+        padRgba.withUnsafeBytes { raw in
+            padTex.replace(region: MTLRegionMake2D(0, 0, 16, 16), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 16 * 4)
+        }
+        launchpadTex = padTex
+
+        // Pre-build static ~52,000-triangle multi-LOD GPU terrain mesh & 43 high-poly subdivided 3D models
+        let tGrid = HdGeometryBuilder.buildTerrainGrid(device: device)
+        hdTerrainBuf = tGrid.buffer
+        hdTerrainVertexCount = tGrid.vertexCount
+        hdModels = HdGeometryBuilder.buildHdModels(device: device, assets: assets, paletteIndex: 0)
+
         vertsOpaque.reserveCapacity(65536)
         vertsShadow.reserveCapacity(16384)
+        vertsParticlesAdd.reserveCapacity(4096)
+        vertsParticlesAlpha.reserveCapacity(4096)
         verts2DSolid.reserveCapacity(4096)
         verts2DFont.reserveCapacity(8192)
+        verts2DRetinaFont.reserveCapacity(8192)
 
-        // Generate crisp 3D night-sky starfield (un-fogged, placed far behind terrain)
+        // Classic starfield
         var sp = VirusPrng(s0: 0x9E37_79B9, s1: 0x85EB_CA6B)
         for _ in 0..<180 {
             let sx = Float(sp.nextWord()) * 0.34
@@ -269,99 +967,169 @@ final class MetalRenderer {
         }
     }
 
-    /// Exact projection matrix matching Virus's camera (`sx = 256*x/z + 160`, `sy = 256*y/z + 70` in 320x200)
-    /// adapted cleanly for arbitrary widescreen/4:3 viewport aspect ratio.
-    func makeVirusProjection(aspect: Float, near: Float = 96.0, far: Float = 18000.0) -> simd_float4x4 {
-        // Virus vertical FOV matches 256 / 100 = 2.56 -> y scale = 2.56 (Y-down world -> Y-up Metal NDC)
+    func makeVirusProjection(aspect: Float, near: Float = 96.0, far: Float = 22000.0) -> simd_float4x4 {
         let fy: Float = 2.56
         let fx: Float = fy / aspect
-        // Horizon sits at y = 16 + 70 = 86 out of 200 -> NDC y = 1 - 2*(86/200) = +0.14
         let cy: Float = 0.14
         let q = far / (far - near)
         return simd_float4x4(columns: (
             SIMD4<Float>(fx, 0, 0, 0),
-            SIMD4<Float>(0, -fy, 0, 0),   // Virus Y points down, Metal NDC Y points up!
-            SIMD4<Float>(0, cy, q, 1),    // Left-handed +Z forward
+            SIMD4<Float>(0, -fy, 0, 0),
+            SIMD4<Float>(0, cy, q, 1),
             SIMD4<Float>(0, 0, -near * q, 0)
         ))
     }
 
-    func draw(game: VirusGameEngine, alpha: Float, passDescriptor: MTLRenderPassDescriptor, viewportSize: CGSize, drawable: MTLDrawable?) {
-        guard let cmd = commandQueue.makeCommandBuffer(),
-              let enc = cmd.makeRenderCommandEncoder(descriptor: passDescriptor)
-        else { return }
+    private func syncTerrainTexturesIfNeeded(terrain: VirusTerrain) {
+        if uploadedWorldId != terrain.worldId {
+            uploadedWorldId = terrain.worldId
+            var heights = [Float](repeating: 1376.0, count: 256 * 256)
+            for tz in 0..<256 {
+                for tx in 0..<256 {
+                    let s = terrain.sampleCached(UInt16(tx << 8), UInt16(tz << 8))
+                    heights[tz * 256 + tx] = Float(s.height)
+                }
+            }
+            heights.withUnsafeBytes { raw in
+                terrainHeightTex.replace(region: MTLRegionMake2D(0, 0, 256, 256), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 256 * 4)
+            }
+        }
 
-        let w = max(Float(viewportSize.width), 1.0)
-        let h = max(Float(viewportSize.height), 1.0)
-        let aspect = w / h
+        // Update infection mask in metaTex (fast single pass over 65536 tiles)
+        let tm = terrain.tileMap
+        for i in 0..<(256 * 256) {
+            let inf: UInt8 = (tm[i] & 0x20) != 0 ? 255 : 0
+            terrainMetaBytes[i * 4 + 1] = inf
+        }
+        terrainMetaBytes.withUnsafeBytes { raw in
+            terrainMetaTex.replace(region: MTLRegionMake2D(0, 0, 256, 256), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 256 * 4)
+        }
+    }
+
+    func draw(game: VirusGameEngine, alpha: Float, passDescriptor: MTLRenderPassDescriptor, viewportSize: CGSize, drawable: CAMetalDrawable?) {
+        guard let cmd = commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeRenderCommandEncoder(descriptor: passDescriptor) else { return }
 
         vertsOpaque.removeAll(keepingCapacity: true)
         vertsShadow.removeAll(keepingCapacity: true)
+        vertsParticlesAdd.removeAll(keepingCapacity: true)
+        vertsParticlesAlpha.removeAll(keepingCapacity: true)
         verts2DSolid.removeAll(keepingCapacity: true)
         verts2DFont.removeAll(keepingCapacity: true)
+        verts2DRetinaFont.removeAll(keepingCapacity: true)
 
-        let palIdx = game.paletteIndex
-        let brightness: Float = palIdx == 0 ? 1.0 : (palIdx == 3 ? 0.55 : max(0.0, 1.0 - Float(palIdx) * 0.1))
+        let aspect = Float(max(viewportSize.width, 1) / max(viewportSize.height, 1))
+        let viewProj = makeVirusProjection(aspect: aspect)
+        let a = game.paused ? 1.0 : alpha
+        let timeSec = (Float(game.frame) + a) / 25.0
 
-        // Clear to deep space navy/black
-        let skyColor = SIMD4<Float>(0.012, 0.016, 0.042, 1.0) * brightness
+        let camXf = lerpWrap16(game.prevCamX, game.camX, a)
+        let camYf = lerpWrap16(game.prevCamY, game.camY, a)
+        let camZf = lerpWrap16(game.prevCamZ, game.camZ, a)
+        let centerTx = floor(camXf / 256.0)
+        let centerTz = floor(camZf / 256.0)
+        let fracX = camXf - centerTx * 256.0
+        let fracZ = camZf - centerTz * 256.0
 
-        // Build 3D scene & 2D overlays depending on game mode
+        // Compute dynamic thruster & explosion lights in camera space
+        var thrPos = SIMD4<Float>(0, 0, 0, 0)
+        if !game.landerDead && (game.landerThrusting || game.mode == .menuLander) {
+            let lx = lerpWrap16(game.prevLanderX, game.landerX, a)
+            let ly = lerpWrap16(game.prevLanderY, game.landerY, a)
+            let lz = lerpWrap16(game.prevLanderZ, game.landerZ, a)
+            let rp = worldToCam(wx: lx, wy: ly + 42.0, wz: lz, camX: camXf, camY: camYf, camZ: camZf)
+            let flicker = 0.85 + 0.15 * sin(timeSec * 38.0)
+            thrPos = SIMD4<Float>(rp.x, rp.y, rp.z, game.landerThrusting ? flicker * 1.15 : 0.0)
+        }
+        var expPos = SIMD4<Float>(0, 0, 0, 0)
+        if game.flashLightIntensity > 0.01 {
+            let ep = worldToCam(wx: Float(game.flashLightX), wy: Float(game.flashLightY), wz: Float(game.flashLightZ), camX: camXf, camY: camYf, camZ: camZf)
+            expPos = SIMD4<Float>(ep.x, ep.y, ep.z, game.flashLightIntensity * 1.8)
+        }
+
+        let isWorldDim = !(game.mode == .playing || game.mode == .dying)
         var uniforms = Uniforms3D(
-            viewProj: makeVirusProjection(aspect: aspect),
-            sunDir: SIMD4<Float>(0.45, -0.78, -0.43, 0),
-            fogColor: skyColor,
+            viewProj: viewProj,
+            sunDir: SIMD4<Float>(0.42, -0.78, -0.46, 0.0),
+            fogColor: hdMode ? SIMD4<Float>(0.075, 0.115, 0.22, 1.0) : SIMD4<Float>(0.015, 0.02, 0.05, 1.0),
             fogParams: SIMD4<Float>(
-                extendedHorizon ? 3600.0 : 9000.0,
-                extendedHorizon ? 7800.0 : 12000.0,
+                hdMode ? 5200.0 : (extendedHorizon ? 4200.0 : 2800.0),
+                hdMode ? 11800.0 : (extendedHorizon ? 8400.0 : 4600.0),
                 zarchLighting ? 1.0 : 0.0,
-                Float(game.frame) + alpha
-            )
+                timeSec
+            ),
+            thrusterPos: thrPos,
+            thrusterCol: SIMD4<Float>(1.0, 0.56, 0.18, 1250.0),
+            flashPos: expPos,
+            flashCol: SIMD4<Float>(1.0, 0.78, 0.32, 2200.0),
+            terrainInfo: SIMD4<Float>(centerTx, centerTz, fracX, fracZ),
+            cameraInfo: SIMD4<Float>(camYf, Float(game.terrain.padLimit >> 8), aspect, isWorldDim ? 0.62 : 1.0)
         )
 
         switch game.mode {
         case .titleSplash:
-            let tint = SIMD4<Float>(brightness, brightness, brightness, 1.0)
-            drawTexturedFullscreen(enc: enc, texture: titleTexture, tint: tint, aspect: aspect)
-            if game.modeTimer > 18 {
-                addText(80, 189, color: assets.colorRGBA(15), text: "Press SPACE or CLICK to play")
+            let fade: Float = game.paletteIndex > 0 ? max(0.05, 1.0 - Float(game.paletteIndex) / 10.0) : 1.0
+            let tint = SIMD4<Float>(fade, fade, fade, 1.0)
+            drawTexturedFullscreen(enc: enc, texture: titleTexture, tint: tint, aspect: aspect, useTitleHD: hdMode)
+            if hdMode {
+                // Subtle clean prompt at bottom of remastered title
+                addHudText(104, 188, color: SIMD4<Float>(1.0, 0.92, 0.45, 0.92), text: "PRESS SPACE OR CLICK")
+                flush2DOverlay(enc: enc)
             }
-            flush2DOverlay(enc: enc)
 
         case .menuLander:
-            buildStarfield(camX: 0, camZ: 0)
-            let pRad = lerpAngleRad(game.prevMenuPitch, game.menuPitch, alpha)
-            let yRad = lerpAngleRad(game.prevMenuYaw, game.menuYaw, alpha)
-            let mz = Float(game.prevMenuZ) + Float(game.menuZ &- game.prevMenuZ) * alpha
-            let rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad)
-            emitModel3D(modelIdx: ModelId.lander.rawValue, rot: rot, pos: SIMD3<Float>(0, 18, mz),
-                        terrain: nil, camX: 0, camY: 0, camZ: 0, paletteIdx: 0)
-            flush3DScene(enc: enc, uniforms: &uniforms)
+            if hdMode {
+                drawSkyDomeHD(enc: enc, uniforms: &uniforms)
+                let pRad = lerpAngleRad(game.prevMenuPitch, game.menuPitch, a)
+                let yRad = lerpAngleRad(game.prevMenuYaw, game.menuYaw, a)
+                let mz = lerpWrap16(game.prevMenuZ, game.menuZ, a)
+                let rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad)
+                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.lander.rawValue, rot: rot, pos: SIMD3<Float>(0, 0, mz))
+            } else {
+                buildStarfield(camX: Float(game.frame) * 16.0, camZ: 0)
+                let pRad = lerpAngleRad(game.prevMenuPitch, game.menuPitch, a)
+                let yRad = lerpAngleRad(game.prevMenuYaw, game.menuYaw, a)
+                let mz = lerpWrap16(game.prevMenuZ, game.menuZ, a)
+                let rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad)
+                emitModel3D(modelIdx: ModelId.lander.rawValue, rot: rot, pos: SIMD3<Float>(0, 0, mz), terrain: nil, camX: 0, camY: 0, camZ: 0, paletteIdx: 0)
+                flush3DScene(enc: enc, uniforms: &uniforms)
+            }
 
             addHudBar(game: game, fullWidth: true)
-            addText(52, 4, color: assets.colorRGBA(3), text: "VIRUS")
-            addText(104, 4, color: assets.colorRGBA(4), text: "(ZARCH)  -  Metal 3D Edition")
-            addText(60, 150, color: assets.colorRGBA(15), text: "LMB: Thrust   RMB: Fire   M: Missile")
-            addText(48, 164, color: assets.colorRGBA(7), text: "CLICK or SPACE to Start   D: Demo Mode")
-            addText(44, 178, color: assets.colorRGBA(5), text: "V: Horizon   L: Lighting   F: Fullscreen")
+            if !game.menuExiting {
+                addHudText(72, 166, color: SIMD4<Float>(1, 1, 1, 1), text: "CLICK OR SPACE TO PLAY")
+                addHudText(52, 180, color: SIMD4<Float>(0.62, 0.86, 1.0, 1), text: "D: DEMO   H: 2026 HD   S: AUDIO")
+            }
             flush2DOverlay(enc: enc)
 
         case .playing, .dying, .waveClear, .gameOver:
-            buildWorld3D(game: game, alpha: alpha)
-            flush3DScene(enc: enc, uniforms: &uniforms)
-            buildWorldHud(game: game, alpha: alpha, enc: enc)
+            if hdMode {
+                syncTerrainTexturesIfNeeded(terrain: game.terrain)
+                drawSkyDomeHD(enc: enc, uniforms: &uniforms)
+                drawTerrainHD(enc: enc, uniforms: &uniforms)
+                drawWorldEntitiesHD(enc: enc, uniforms: &uniforms, game: game, alpha: a, camXf: camXf, camYf: camYf, camZf: camZf)
+                flushShadowsAndBeams(enc: enc, uniforms: &uniforms)
+                flushParticlesHD(enc: enc, uniforms: &uniforms)
+            } else {
+                buildWorld3DClassic(game: game, alpha: a)
+                flush3DScene(enc: enc, uniforms: &uniforms)
+            }
+            buildWorldHud(game: game, alpha: a, enc: enc)
             flush2DOverlay(enc: enc)
 
         case .highScores:
-            let tint = SIMD4<Float>(0.38, 0.38, 0.42, 1.0)
-            drawTexturedFullscreen(enc: enc, texture: titleTexture, tint: tint, aspect: aspect)
-            addText(4, 38, color: assets.colorRGBA(15), text: "Scores which I have deigned to take note of:")
+            let tint = SIMD4<Float>(0.34, 0.34, 0.40, 1.0)
+            drawTexturedFullscreen(enc: enc, texture: titleTexture, tint: tint, aspect: aspect, useTitleHD: hdMode)
+            if hdMode {
+                addRect(26, 28, 268, 164, color: SIMD4<Float>(0.02, 0.04, 0.09, 0.72))
+            }
+            addHudText(34, 38, color: SIMD4<Float>(1, 1, 1, 1), text: "Scores which I have deigned to take note of:")
             for (i, e) in game.highScores.enumerated() {
                 let y = Float(60 + i * 10)
-                addText(54, y, color: assets.colorRGBA(7), text: String(format: "%6d", e.score))
-                addText(130, y, color: assets.colorRGBA(15), text: e.name)
+                addHudText(54, y, color: assets.colorRGBA(7), text: String(format: "%6d", e.score))
+                addHudText(130, y, color: SIMD4<Float>(0.92, 0.95, 1.0, 1), text: e.name)
             }
-            addText(76, 178, color: assets.colorRGBA(15), text: "<Press SPACE or CLICK>")
+            addHudText(76, 178, color: SIMD4<Float>(1, 1, 1, 1), text: "<Press SPACE or CLICK>")
             flush2DOverlay(enc: enc)
         }
 
@@ -372,10 +1140,313 @@ final class MetalRenderer {
         cmd.commit()
     }
 
-    // MARK: - 3D World Geometry Builder
+    // MARK: - 2026 HD 3D Scene Pass
+
+    private func drawSkyDomeHD(enc: MTLRenderCommandEncoder, uniforms: inout Uniforms3D) {
+        enc.setRenderPipelineState(pipelineSkyHD)
+        enc.setDepthStencilState(depthState2D)
+        enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
+    private func drawTerrainHD(enc: MTLRenderCommandEncoder, uniforms: inout Uniforms3D) {
+        enc.setRenderPipelineState(pipelineTerrainHD)
+        enc.setDepthStencilState(depthStateOpaque)
+        enc.setVertexBuffer(hdTerrainBuf, offset: 0, index: 0)
+        enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+        enc.setVertexTexture(terrainHeightTex, index: 0)
+        enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+        enc.setFragmentTexture(terrainMetaTex, index: 0)
+        enc.setFragmentTexture(launchpadTex, index: 1)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: hdTerrainVertexCount)
+    }
+
+    private func drawHdModel(
+        enc: MTLRenderCommandEncoder,
+        uniforms: inout Uniforms3D,
+        modelIdx: Int,
+        rot: simd_float3x3?,
+        pos: SIMD3<Float>,
+        terrain: VirusTerrain? = nil,
+        camX: Float = 0, camY: Float = 0, camZ: Float = 0
+    ) {
+        let mesh = hdModels[modelIdx]
+        guard let vbuf = mesh.vertexBuffer, !mesh.vertices.isEmpty else { return }
+
+        let useRot = mesh.hasRotation && rot != nil
+        var modelMat = matrix_identity_float4x4
+        var normMat = matrix_identity_float4x4
+        if useRot, let r = rot {
+            modelMat = simd_float4x4(
+                SIMD4<Float>(r.columns.0, 0),
+                SIMD4<Float>(r.columns.1, 0),
+                SIMD4<Float>(r.columns.2, 0),
+                SIMD4<Float>(pos, 1)
+            )
+            normMat = simd_float4x4(
+                SIMD4<Float>(r.columns.0, 0),
+                SIMD4<Float>(r.columns.1, 0),
+                SIMD4<Float>(r.columns.2, 0),
+                SIMD4<Float>(0, 0, 0, 1)
+            )
+        } else {
+            modelMat.columns.3 = SIMD4<Float>(pos, 1)
+        }
+
+        var inst = HdModelInstance(
+            modelMatrix: modelMat,
+            normalMatrix: normMat,
+            tintAndFlags: SIMD4<Float>(1, 1, 1, 0)
+        )
+
+        enc.setRenderPipelineState(pipelineModelHD)
+        enc.setDepthStencilState(depthStateOpaque)
+        enc.setVertexBuffer(vbuf, offset: 0, index: 0)
+        enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+        enc.setVertexBytes(&inst, length: MemoryLayout<HdModelInstance>.stride, index: 2)
+        enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.vertices.count)
+
+        // Emit crisp ground-conforming shadow onto terrain
+        if mesh.castsShadow, let t = terrain {
+            var shadVerts = [SIMD3<Float>](repeating: .zero, count: mesh.shadowVertices.count)
+            for (vi, lv0) in mesh.shadowVertices.enumerated() {
+                var lv = lv0
+                if useRot, let r = rot { lv = r * lv }
+                let wp = pos + lv
+                let gx = UInt16(truncatingIfNeeded: Int32(floor(wp.x + camX)))
+                let gz = UInt16(truncatingIfNeeded: Int32(floor(wp.z + camZ - Float(0x0E00))))
+                let gy = useRot ? t.sampleExact(gx, gz).height : t.sampleCached(gx, gz).height
+                shadVerts[vi] = SIMD3<Float>(wp.x, Float(gy) - camY - 8.0, wp.z)
+            }
+            let shadCol = SIMD4<Float>(0.01, 0.02, 0.05, 0.56)
+            for (v0, v1, v2, fn0) in mesh.shadowFaceIndices {
+                var drawShad = true
+                if useRot, let r = rot {
+                    drawShad = (r * fn0).y >= 0
+                }
+                if drawShad {
+                    vertsShadow.append(Vertex3D(pos: shadVerts[v0], normal: .zero, color: shadCol))
+                    vertsShadow.append(Vertex3D(pos: shadVerts[v1], normal: .zero, color: shadCol))
+                    vertsShadow.append(Vertex3D(pos: shadVerts[v2], normal: .zero, color: shadCol))
+                }
+            }
+        }
+    }
+
+    private func drawWorldEntitiesHD(
+        enc: MTLRenderCommandEncoder,
+        uniforms: inout Uniforms3D,
+        game: VirusGameEngine,
+        alpha a: Float,
+        camXf: Float, camYf: Float, camZf: Float
+    ) {
+        let terrain = game.terrain
+        let centerTx = Int(floor(camXf / 256.0))
+        let centerTz = Int(floor(camZf / 256.0))
+        let fracX = camXf - Float(centerTx) * 256.0
+        let fracZ = camZf - Float(centerTz) * 256.0
+        let radarSpin = Mat3Fixed.fromPitchYawFloat(0, (Float(game.frame) + a) * (1024.0 * Float.pi * 2.0 / 65536.0))
+
+        // Scenery objects across extended HD horizon
+        for dz in (-12)..<30 {
+            let tz = (centerTz + dz) & 255
+            let rz = Float(dz * 256) - fracZ + Float(0x0E00)
+            if rz < 260.0 || rz > 8400.0 { continue }
+
+            for dx in (-22)..<22 {
+                let tx = (centerTx + dx) & 255
+                let tb = terrain.tileMap[tz * 256 + tx]
+                let obj = tb & 0x1F
+                if obj == 0 { continue }
+
+                let rx = Float(dx * 256) - fracX
+                if abs(rx) > rz * 1.15 + 600.0 { continue } // frustum cull
+
+                let s = terrain.sampleCached(UInt16(tx << 8), UInt16(tz << 8))
+                let basePos = SIMD3<Float>(rx, Float(s.height) - camYf, rz)
+                if obj == 0x0B {
+                    drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.radarBase.rawValue, rot: nil, pos: basePos, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                    drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.radarDish.rawValue, rot: radarSpin, pos: basePos + SIMD3<Float>(0, -336, 0), terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                } else if obj == 0x0C {
+                    drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.waterBeast.rawValue, rot: radarSpin, pos: basePos, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                } else {
+                    let mIdx = assets.sceneryTable[Int(tb & 0x3F)]
+                    if mIdx != 0xFF {
+                        drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: Int(mIdx), rot: nil, pos: basePos, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                    }
+                }
+            }
+        }
+
+        // Player Lander (smooth 60/120 Hz interpolated!)
+        if !game.landerDead {
+            let lx = lerpWrap16(game.prevLanderX, game.landerX, a)
+            let ly = lerpWrap16(game.prevLanderY, game.landerY, a)
+            let lz = lerpWrap16(game.prevLanderZ, game.landerZ, a)
+            let relL = worldToCam(wx: lx, wy: ly, wz: lz, camX: camXf, camY: camYf, camZ: camZf)
+            let pRad = lerpAngleRad(game.prevLanderPitch, game.landerPitch, a)
+            let yRad = lerpAngleRad(game.prevLanderYaw, game.landerYaw, a)
+            let rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad)
+            drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.lander.rawValue, rot: rot, pos: relL, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+
+            // Volumetric engine nozzle glow when thrusting!
+            if game.landerThrusting {
+                let nozzlePos = relL + rot * SIMD3<Float>(0, 34, 0)
+                emitGlowQuad(center: nozzlePos, halfSize: 48.0, color: SIMD4<Float>(1.0, 0.72, 0.25, 0.95), sharpness: 3.2, isSmoke: false, into: &vertsParticlesAdd)
+            }
+        }
+
+        // Enemies & Homing Missiles
+        for e in game.enemies where e.active {
+            guard let mid = e.modelId else { continue }
+            let ex = lerpWrap16(e.prevX, e.x, a)
+            let ey = lerpWrap16(e.prevY, e.y, a)
+            let ez = lerpWrap16(e.prevZ, e.z, a)
+            let rel = worldToCam(wx: ex, wy: ey, wz: ez, camX: camXf, camY: camYf, camZ: camZf)
+            if rel.z > 180.0 && rel.z < 9200.0 && abs(rel.x) < 9200.0 {
+                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: mid.rawValue, rot: e.modelMat.toFloat3x3(), pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+            }
+        }
+
+        // 3D Particle Models & Volumetric Soft Glow Particles
+        let tumbleRot = game.matTumble.toFloat3x3()
+        let wobbleRot = game.matWobble.toFloat3x3()
+        let palIdx = game.mode == .playing || game.mode == .dying ? 0 : 3
+
+        for p in game.particles {
+            if p.kind == .scorePopup { continue }
+            let px = lerpWrap16(p.prevX, p.x, a)
+            let py = lerpWrap16(p.prevY, p.y, a)
+            let pz = lerpWrap16(p.prevZ, p.z, a)
+            let rel = worldToCam(wx: px, wy: py, wz: pz, camX: camXf, camY: camYf, camZ: camZf)
+            if rel.z < 140.0 || rel.z > 8800.0 || abs(rel.x) > 8800.0 { continue }
+
+            switch p.kind {
+            case .virusBomb:
+                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.virusBomb.rawValue, rot: wobbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+            case .debris3D:
+                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.debris.rawValue, rot: tumbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+            case .fishR:
+                let mid: ModelId = (game.frame & 1) != 0 ? .fishR0 : .fishR1
+                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+            case .fishL:
+                let mid: ModelId = (game.frame & 1) != 0 ? .fishL0 : .fishL1
+                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+            case .smoke:
+                let sz: Float = 28.0 + Float(16 - min(16, p.life)) * 2.2
+                emitGlowQuad(center: rel, halfSize: sz, color: SIMD4<Float>(0.18, 0.20, 0.24, 0.42), sharpness: 2.4, isSmoke: true, into: &vertsParticlesAlpha)
+            case .exhaust, .explosionEmber:
+                let col = assets.colorRGBA(p.color, paletteIndex: palIdx)
+                let sz: Float = (p.kind == .exhaust) ? 26.0 : 34.0
+                emitGlowQuad(center: rel, halfSize: sz, color: SIMD4<Float>(col.x, col.y, col.z, 0.92), sharpness: 3.4, isSmoke: false, into: &vertsParticlesAdd)
+                if let gy = p.groundY {
+                    let sPos = SIMD3<Float>(rel.x, Float(gy) - camYf - 6.0, rel.z)
+                    emitBillboardQuad(center: sPos, halfSize: 10.0, color: SIMD4<Float>(0, 0, 0, 0.42), into: &vertsShadow)
+                }
+            case .playerBullet, .enemyBullet:
+                let col = (p.kind == .playerBullet) ? SIMD4<Float>(1.0, 0.94, 0.55, 1.0) : SIMD4<Float>(1.0, 0.28, 0.35, 1.0)
+                emitGlowQuad(center: rel, halfSize: 28.0, color: col, sharpness: 4.5, isSmoke: false, into: &vertsParticlesAdd)
+            default:
+                let col = assets.colorRGBA(p.color, paletteIndex: palIdx)
+                emitGlowQuad(center: rel, halfSize: 22.0, color: SIMD4<Float>(col.x, col.y, col.z, 0.88), sharpness: 3.6, isSmoke: false, into: &vertsParticlesAdd)
+            }
+        }
+
+        // Attractor electric lightning beams
+        var bPrng = VirusPrng(s0: UInt32(game.frame) &* 2654435761 &+ 1, s1: 0x1337_BEEF)
+        for b in game.beams {
+            let p0 = worldToCam(wx: Float(b.x0), wy: Float(b.y0), wz: Float(b.z0), camX: camXf, camY: camYf, camZ: camZf)
+            let p4 = worldToCam(wx: Float(b.x1), wy: Float(b.y1), wz: Float(b.z1), camX: camXf, camY: camYf, camZ: camZf)
+            var pts = [p0, p0, p0, p0, p4]
+            for k in 1...3 {
+                let t = Float(k) * 0.25
+                let j = SIMD3<Float>(Float(bPrng.nextWord() >> 8), Float(bPrng.nextWord() >> 8), Float(bPrng.nextWord() >> 8))
+                pts[k] = simd_mix(p0, p4, SIMD3<Float>(repeating: t)) + j
+            }
+            for k in 0..<4 {
+                emitBeamSegment(a: pts[k], b: pts[k + 1], halfWidth: 16.0, color: SIMD4<Float>(0.45, 0.85, 1.0, 1.0))
+                emitBeamSegment(a: pts[k], b: pts[k + 1], halfWidth: 6.0, color: SIMD4<Float>(1.0, 1.0, 1.0, 1.0))
+            }
+        }
+    }
+
+    private func emitGlowQuad(center: SIMD3<Float>, halfSize: Float, color: SIMD4<Float>, sharpness: Float, isSmoke: Bool, into buf: inout [ParticleVertexHD]) {
+        let p0 = center + SIMD3<Float>(-halfSize, -halfSize, 0)
+        let p1 = center + SIMD3<Float>(halfSize, -halfSize, 0)
+        let p2 = center + SIMD3<Float>(halfSize, halfSize, 0)
+        let p3 = center + SIMD3<Float>(-halfSize, halfSize, 0)
+        let fl = SIMD2<Float>(sharpness, isSmoke ? 1.0 : 0.0)
+        buf.append(ParticleVertexHD(pos: p0, uv: SIMD2<Float>(-1, -1), color: color, flags: fl))
+        buf.append(ParticleVertexHD(pos: p1, uv: SIMD2<Float>(1, -1), color: color, flags: fl))
+        buf.append(ParticleVertexHD(pos: p2, uv: SIMD2<Float>(1, 1), color: color, flags: fl))
+        buf.append(ParticleVertexHD(pos: p0, uv: SIMD2<Float>(-1, -1), color: color, flags: fl))
+        buf.append(ParticleVertexHD(pos: p2, uv: SIMD2<Float>(1, 1), color: color, flags: fl))
+        buf.append(ParticleVertexHD(pos: p3, uv: SIMD2<Float>(-1, 1), color: color, flags: fl))
+    }
+
+    private func flushShadowsAndBeams(enc: MTLRenderCommandEncoder, uniforms: inout Uniforms3D) {
+        if !vertsOpaque.isEmpty {
+            enc.setRenderPipelineState(pipeline3DOpaque)
+            enc.setDepthStencilState(depthStateOpaque)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+            enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+            vertsOpaque.withUnsafeBytes { raw in
+                if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
+                    enc.setVertexBuffer(buf, offset: 0, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertsOpaque.count)
+                }
+            }
+        }
+        if !vertsShadow.isEmpty {
+            enc.setRenderPipelineState(pipeline3DAlpha)
+            enc.setDepthStencilState(depthStateAlpha)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+            enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+            vertsShadow.withUnsafeBytes { raw in
+                if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
+                    enc.setVertexBuffer(buf, offset: 0, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertsShadow.count)
+                }
+            }
+        }
+    }
+
+    private func flushParticlesHD(enc: MTLRenderCommandEncoder, uniforms: inout Uniforms3D) {
+        // Depth test against opaque 3D world without writing depth so overlapping glows blend seamlessly
+        let dsPart = MTLDepthStencilDescriptor()
+        dsPart.depthCompareFunction = .lessEqual
+        dsPart.isDepthWriteEnabled = false
+        guard let partDepth = device.makeDepthStencilState(descriptor: dsPart) else { return }
+
+        if !vertsParticlesAlpha.isEmpty {
+            enc.setRenderPipelineState(pipelineParticleAlphaHD)
+            enc.setDepthStencilState(partDepth)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+            vertsParticlesAlpha.withUnsafeBytes { raw in
+                if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
+                    enc.setVertexBuffer(buf, offset: 0, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertsParticlesAlpha.count)
+                }
+            }
+        }
+        if !vertsParticlesAdd.isEmpty {
+            enc.setRenderPipelineState(pipelineParticleAddHD)
+            enc.setDepthStencilState(partDepth)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+            vertsParticlesAdd.withUnsafeBytes { raw in
+                if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
+                    enc.setVertexBuffer(buf, offset: 0, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertsParticlesAdd.count)
+                }
+            }
+        }
+    }
+
+    // MARK: - Classic 1988 3D World Geometry Builder (Toggleable via H)
 
     private func buildStarfield(camX: Float, camZ: Float) {
-        let starNormal = SIMD3<Float>(0, 0, -2) // Unlit + un-fogged sentinel
+        let starNormal = SIMD3<Float>(0, 0, -2)
         for s in stars {
             var px = s.pos.x - (camX * 0.04).truncatingRemainder(dividingBy: 9000)
             if px < -9000 { px += 18000 } else if px > 9000 { px -= 18000 }
@@ -394,8 +1465,7 @@ final class MetalRenderer {
         }
     }
 
-    private func buildWorld3D(game: VirusGameEngine, alpha: Float) {
-        let a = game.paused ? 1.0 : alpha
+    private func buildWorld3DClassic(game: VirusGameEngine, alpha a: Float) {
         let camXf = lerpWrap16(game.prevCamX, game.camX, a)
         let camYf = lerpWrap16(game.prevCamY, game.camY, a)
         let camZf = lerpWrap16(game.prevCamZ, game.camZ, a)
@@ -415,18 +1485,14 @@ final class MetalRenderer {
 
         let radarSpin = Mat3Fixed.fromPitchYawFloat(0, (Float(game.frame) + a) * (1024.0 * Float.pi * 2.0 / 65536.0))
 
-        // Emit hardware 3D terrain mesh + scenery objects
-        let zRange = (-nearTiles)..<farTiles
-        let xRange = (-halfTiles)..<halfTiles
-
-        for dz in zRange {
+        for dz in (-nearTiles)..<farTiles {
             let tz0 = (centerTz + dz) & 255
             let tz1 = (centerTz + dz + 1) & 255
             let rz0 = Float(dz * 256) - fracZ + Float(0x0E00)
             let rz1 = rz0 + 256.0
             if rz1 < 120.0 { continue }
 
-            for dx in xRange {
+            for dx in (-halfTiles)..<halfTiles {
                 let tx0 = (centerTx + dx) & 255
                 let tx1 = (centerTx + dx + 1) & 255
                 let rx0 = Float(dx * 256) - fracX
@@ -442,57 +1508,41 @@ final class MetalRenderer {
                 if (tb & 0x20) != 0 {
                     colIdx = assets.virusColors[Int((UInt16(bitPattern: s00.height) >> 3) & 7)]
                 }
-                var col = assets.colorRGBA(colIdx, paletteIndex: palIdx)
-
-                // Subtle water shimmer in Metal 3D mode
-                if colIdx == 8 && zarchLighting {
-                    let wave = sin((Float(tx0 + tz0) * 0.7) + (Float(game.frame) + a) * 0.14) * 0.04
-                    col.x = max(0, min(1, col.x + wave))
-                    col.y = max(0, min(1, col.y + wave))
-                    col.z = max(0, min(1, col.z + wave * 1.4))
-                }
+                let col = assets.colorRGBA(colIdx, paletteIndex: palIdx)
 
                 let p00 = SIMD3<Float>(rx0, Float(s00.height) - camYf, rz0)
                 let p10 = SIMD3<Float>(rx1, Float(s10.height) - camYf, rz0)
                 let p01 = SIMD3<Float>(rx0, Float(s01.height) - camYf, rz1)
                 let p11 = SIMD3<Float>(rx1, Float(s11.height) - camYf, rz1)
 
-                // Compute exact outward-upward face normals (Virus Y points down, so up is -Y)
                 let nA = simd_normalize(simd_cross(p10 - p00, p01 - p00))
                 let nB = simd_normalize(simd_cross(p11 - p10, p01 - p10))
 
                 vertsOpaque.append(Vertex3D(pos: p00, normal: nA, color: col))
                 vertsOpaque.append(Vertex3D(pos: p10, normal: nA, color: col))
                 vertsOpaque.append(Vertex3D(pos: p01, normal: nA, color: col))
-
                 vertsOpaque.append(Vertex3D(pos: p10, normal: nB, color: col))
                 vertsOpaque.append(Vertex3D(pos: p11, normal: nB, color: col))
                 vertsOpaque.append(Vertex3D(pos: p01, normal: nB, color: col))
 
-                // Emit 3D scenery object on this vertex if present
                 let obj = tb & 0x1F
                 if obj != 0 && rz0 > 300.0 && rz0 < (extendedHorizon ? 6400.0 : 3200.0) {
                     let basePos = p00
                     if obj == 0x0B {
-                        emitModel3D(modelIdx: ModelId.radarBase.rawValue, rot: nil, pos: basePos,
-                                    terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
-                        emitModel3D(modelIdx: ModelId.radarDish.rawValue, rot: radarSpin, pos: basePos + SIMD3<Float>(0, -336, 0),
-                                    terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
+                        emitModel3D(modelIdx: ModelId.radarBase.rawValue, rot: nil, pos: basePos, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
+                        emitModel3D(modelIdx: ModelId.radarDish.rawValue, rot: radarSpin, pos: basePos + SIMD3<Float>(0, -336, 0), terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
                     } else if obj == 0x0C {
-                        emitModel3D(modelIdx: ModelId.waterBeast.rawValue, rot: radarSpin, pos: basePos,
-                                    terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
+                        emitModel3D(modelIdx: ModelId.waterBeast.rawValue, rot: radarSpin, pos: basePos, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
                     } else {
                         let mIdx = assets.sceneryTable[Int(tb & 0x3F)]
                         if mIdx != 0xFF {
-                            emitModel3D(modelIdx: Int(mIdx), rot: nil, pos: basePos,
-                                        terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
+                            emitModel3D(modelIdx: Int(mIdx), rot: nil, pos: basePos, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
                         }
                     }
                 }
             }
         }
 
-        // Player Lander (smoothly interpolated 60/120 Hz!)
         if !game.landerDead {
             let lx = lerpWrap16(game.prevLanderX, game.landerX, a)
             let ly = lerpWrap16(game.prevLanderY, game.landerY, a)
@@ -501,11 +1551,9 @@ final class MetalRenderer {
             let pRad = lerpAngleRad(game.prevLanderPitch, game.landerPitch, a)
             let yRad = lerpAngleRad(game.prevLanderYaw, game.landerYaw, a)
             let rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad)
-            emitModel3D(modelIdx: ModelId.lander.rawValue, rot: rot, pos: relL,
-                        terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
+            emitModel3D(modelIdx: ModelId.lander.rawValue, rot: rot, pos: relL, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
         }
 
-        // Enemies & Homing Missiles
         let maxDrawZ: Float = extendedHorizon ? 6800.0 : 3600.0
         for e in game.enemies where e.active {
             guard let mid = e.modelId else { continue }
@@ -514,12 +1562,10 @@ final class MetalRenderer {
             let ez = lerpWrap16(e.prevZ, e.z, a)
             let rel = worldToCam(wx: ex, wy: ey, wz: ez, camX: camXf, camY: camYf, camZ: camZf)
             if rel.z > 200.0 && rel.z < maxDrawZ && abs(rel.x) < maxDrawZ {
-                emitModel3D(modelIdx: mid.rawValue, rot: e.modelMat.toFloat3x3(), pos: rel,
-                            terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
+                emitModel3D(modelIdx: mid.rawValue, rot: e.modelMat.toFloat3x3(), pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
             }
         }
 
-        // Particles (3D models + glowing 3D billboards + ground shadows)
         let tumbleRot = game.matTumble.toFloat3x3()
         let wobbleRot = game.matWobble.toFloat3x3()
         for p in game.particles {
@@ -531,20 +1577,10 @@ final class MetalRenderer {
             if rel.z < 140.0 || rel.z > maxDrawZ || abs(rel.x) > maxDrawZ { continue }
 
             switch p.kind {
-            case .virusBomb:
-                emitModel3D(modelIdx: ModelId.virusBomb.rawValue, rot: wobbleRot, pos: rel,
-                            terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
-            case .debris3D:
-                emitModel3D(modelIdx: ModelId.debris.rawValue, rot: tumbleRot, pos: rel,
-                            terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
-            case .fishR:
-                let mid: ModelId = (game.frame & 1) != 0 ? .fishR0 : .fishR1
-                emitModel3D(modelIdx: mid.rawValue, rot: tumbleRot, pos: rel,
-                            terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
-            case .fishL:
-                let mid: ModelId = (game.frame & 1) != 0 ? .fishL0 : .fishL1
-                emitModel3D(modelIdx: mid.rawValue, rot: tumbleRot, pos: rel,
-                            terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
+            case .virusBomb: emitModel3D(modelIdx: ModelId.virusBomb.rawValue, rot: wobbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
+            case .debris3D: emitModel3D(modelIdx: ModelId.debris.rawValue, rot: tumbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
+            case .fishR: emitModel3D(modelIdx: ((game.frame & 1) != 0 ? ModelId.fishR0 : ModelId.fishR1).rawValue, rot: tumbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
+            case .fishL: emitModel3D(modelIdx: ((game.frame & 1) != 0 ? ModelId.fishL0 : ModelId.fishL1).rawValue, rot: tumbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf, paletteIdx: palIdx)
             default:
                 let sz: Float = (p.kind == .playerBullet || p.kind == .enemyBullet) ? 14.0 : 12.0
                 let col = assets.colorRGBA(p.color, paletteIndex: palIdx)
@@ -556,7 +1592,6 @@ final class MetalRenderer {
             }
         }
 
-        // Attractor 3D jagged lightning beams
         var bPrng = VirusPrng(s0: UInt32(game.frame) &* 2654435761 &+ 1, s1: 0x1337_BEEF)
         for b in game.beams {
             let p0 = worldToCam(wx: Float(b.x0), wy: Float(b.y0), wz: Float(b.z0), camX: camXf, camY: camYf, camZ: camZf)
@@ -582,12 +1617,8 @@ final class MetalRenderer {
     }
 
     private func emitModel3D(
-        modelIdx: Int,
-        rot: simd_float3x3?,
-        pos: SIMD3<Float>,
-        terrain: VirusTerrain?,
-        camX: Float, camY: Float, camZ: Float,
-        paletteIdx: Int
+        modelIdx: Int, rot: simd_float3x3?, pos: SIMD3<Float>,
+        terrain: VirusTerrain?, camX: Float, camY: Float, camZ: Float, paletteIdx: Int
     ) {
         let mesh = assets.models[modelIdx]
         let useRot = mesh.hasRotation && rot != nil
@@ -606,12 +1637,10 @@ final class MetalRenderer {
                 let gx = UInt16(truncatingIfNeeded: Int32(floor(wp.x + camX)))
                 let gz = UInt16(truncatingIfNeeded: Int32(floor(wp.z + camZ - Float(0x0E00))))
                 let gy = useRot ? t.sampleExact(gx, gz).height : t.sampleCached(gx, gz).height
-                // Lift shadow slightly (-6 units in Y-down) to avoid Z-fighting with terrain
                 shadVerts[vi] = SIMD3<Float>(wp.x, Float(gy) - camY - 6.0, wp.z)
             }
         }
 
-        // Emit shadows
         if doShadow {
             let shadCol = SIMD4<Float>(0, 0, 0, 0.72)
             for f in mesh.faces {
@@ -628,12 +1657,11 @@ final class MetalRenderer {
             }
         }
 
-        // Emit solid 3D model faces
         for f in mesh.faces {
             var fn = SIMD3<Float>(Float(f.nx), Float(f.ny), Float(f.nz))
             if useRot, let r = rot {
                 fn = r * fn
-                if simd_dot(fn, pos) > 0 { continue } // Backface cull matching original ($678ba)
+                if simd_dot(fn, pos) > 0 { continue }
             }
             let len = simd_length(fn)
             let norm = len > 0.001 ? fn / len : SIMD3<Float>(0, -1, 0)
@@ -671,36 +1699,13 @@ final class MetalRenderer {
     }
 
     private func flush3DScene(enc: MTLRenderCommandEncoder, uniforms: inout Uniforms3D) {
-        if !vertsOpaque.isEmpty {
-            enc.setRenderPipelineState(pipeline3DOpaque)
-            enc.setDepthStencilState(depthStateOpaque)
-            enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
-            enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
-            vertsOpaque.withUnsafeBytes { raw in
-                if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
-                    enc.setVertexBuffer(buf, offset: 0, index: 0)
-                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertsOpaque.count)
-                }
-            }
-        }
-        if !vertsShadow.isEmpty {
-            enc.setRenderPipelineState(pipeline3DAlpha)
-            enc.setDepthStencilState(depthStateAlpha)
-            enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
-            enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
-            vertsShadow.withUnsafeBytes { raw in
-                if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
-                    enc.setVertexBuffer(buf, offset: 0, index: 0)
-                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertsShadow.count)
-                }
-            }
-        }
+        flushShadowsAndBeams(enc: enc, uniforms: &uniforms)
     }
 
-    // MARK: - 2D HUD, Radar & Bitmap Font Overlay (Virtual 320x200 Coordinates)
+    // MARK: - 2D Overlay, 256x256 HD Tactical Radar & Retina High-DPI Typography
 
     private func toNdc(_ x: Float, _ y: Float) -> SIMD2<Float> {
-        SIMD2<Float>((x / 160.0) - 1.0, 1.0 - (y / 100.0))
+        SIMD2<Float>(x / 160.0 - 1.0, 1.0 - y / 100.0)
     }
 
     private func addRect(_ x: Float, _ y: Float, _ w: Float, _ h: Float, color: SIMD4<Float>) {
@@ -714,99 +1719,292 @@ final class MetalRenderer {
         verts2DSolid.append(Vertex2D(pos: p3, uv: .zero, color: color))
     }
 
-    @discardableResult
-    private func addGlyph(_ x: Float, _ y: Float, color: SIMD4<Float>, ch: UInt8) -> Float {
-        if ch < 0x20 || ch >= 0x20 + 108 { return 5 }
-        let idx = Int(ch - 0x20)
-        let adv = Float(assets.font[idx * 10 + 9])
-        let gx = Float((idx % 16) * 8)
-        let gy = Float((idx / 16) * 9)
-        let u0 = gx / 128.0, v0 = gy / 72.0
-        let u1 = (gx + 8.0) / 128.0, v1 = (gy + 9.0) / 72.0
-        let p0 = toNdc(x, y), p1 = toNdc(x + 8, y)
-        let p2 = toNdc(x + 8, y + 9), p3 = toNdc(x, y + 9)
-        verts2DFont.append(Vertex2D(pos: p0, uv: SIMD2<Float>(u0, v0), color: color))
-        verts2DFont.append(Vertex2D(pos: p1, uv: SIMD2<Float>(u1, v0), color: color))
-        verts2DFont.append(Vertex2D(pos: p2, uv: SIMD2<Float>(u1, v1), color: color))
-        verts2DFont.append(Vertex2D(pos: p0, uv: SIMD2<Float>(u0, v0), color: color))
-        verts2DFont.append(Vertex2D(pos: p2, uv: SIMD2<Float>(u1, v1), color: color))
-        verts2DFont.append(Vertex2D(pos: p3, uv: SIMD2<Float>(u0, v1), color: color))
-        return adv
+    private func addTri2D(_ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float, _ x2: Float, _ y2: Float, color: SIMD4<Float>) {
+        verts2DSolid.append(Vertex2D(pos: toNdc(x0, y0), uv: .zero, color: color))
+        verts2DSolid.append(Vertex2D(pos: toNdc(x1, y1), uv: .zero, color: color))
+        verts2DSolid.append(Vertex2D(pos: toNdc(x2, y2), uv: .zero, color: color))
     }
 
-    private func addText(_ x: Float, _ y: Float, color: SIMD4<Float>, text: String) {
+    private func addClassicGlyph(_ x: Float, _ y: Float, color: SIMD4<Float>, ch: UInt8) -> Float {
+        if ch < 32 { return x }
+        var idx = Int(ch) - 32
+        if idx >= 108 { idx = 0 }
+        let gx = Float((idx % 16) * 8) / 128.0
+        let gy = Float((idx / 16) * 9) / 72.0
+        let gw: Float = 8.0 / 128.0
+        let gh: Float = 9.0 / 72.0
+        let p0 = toNdc(x, y), p1 = toNdc(x + 8, y)
+        let p2 = toNdc(x + 8, y + 9), p3 = toNdc(x, y + 9)
+        verts2DFont.append(Vertex2D(pos: p0, uv: SIMD2<Float>(gx, gy), color: color))
+        verts2DFont.append(Vertex2D(pos: p1, uv: SIMD2<Float>(gx + gw, gy), color: color))
+        verts2DFont.append(Vertex2D(pos: p2, uv: SIMD2<Float>(gx + gw, gy + gh), color: color))
+        verts2DFont.append(Vertex2D(pos: p0, uv: SIMD2<Float>(gx, gy), color: color))
+        verts2DFont.append(Vertex2D(pos: p2, uv: SIMD2<Float>(gx + gw, gy + gh), color: color))
+        verts2DFont.append(Vertex2D(pos: p3, uv: SIMD2<Float>(gx, gy + gh), color: color))
+        let adv = assets.font[idx * 10 + 9]
+        return x + Float(adv > 0 ? adv : 5)
+    }
+
+    private func addRetinaText(_ x: Float, _ y: Float, size: Float = 9.2, color: SIMD4<Float>, text: String) {
         var cx = x
-        for b in text.utf8 {
-            cx += addGlyph(cx, y, color: color, ch: b)
+        let cellW = size * 0.92
+        let cellH = size * 1.05
+        for ch in text.utf8 {
+            if ch < 32 || ch >= 127 { cx += size * 0.45; continue }
+            let g = retinaFont.glyphs[Int(ch) - 32]
+            let p0 = toNdc(cx, y - 0.8)
+            let p1 = toNdc(cx + cellW, y - 0.8)
+            let p2 = toNdc(cx + cellW, y - 0.8 + cellH)
+            let p3 = toNdc(cx, y - 0.8 + cellH)
+            verts2DRetinaFont.append(Vertex2D(pos: p0, uv: SIMD2<Float>(g.u0, g.v0), color: color))
+            verts2DRetinaFont.append(Vertex2D(pos: p1, uv: SIMD2<Float>(g.u1, g.v0), color: color))
+            verts2DRetinaFont.append(Vertex2D(pos: p2, uv: SIMD2<Float>(g.u1, g.v1), color: color))
+            verts2DRetinaFont.append(Vertex2D(pos: p0, uv: SIMD2<Float>(g.u0, g.v0), color: color))
+            verts2DRetinaFont.append(Vertex2D(pos: p2, uv: SIMD2<Float>(g.u1, g.v1), color: color))
+            verts2DRetinaFont.append(Vertex2D(pos: p3, uv: SIMD2<Float>(g.u0, g.v1), color: color))
+            cx += g.advanceNorm * cellW
+        }
+    }
+
+    private func addHudText(_ x: Float, _ y: Float, size: Float = 8.4, color: SIMD4<Float>, text: String) {
+        if hdMode {
+            addRetinaText(x, y, size: size, color: color, text: text)
+        } else {
+            var cx = x
+            for ch in text.utf8 { cx = addClassicGlyph(cx, y, color: color, ch: ch) }
         }
     }
 
     private func addHudBar(game: VirusGameEngine, fullWidth: Bool) {
-        let x0: Float = fullWidth ? 0 : 64
-        let bw: Float = 320 - x0
-        addRect(x0, 0, bw, 1, color: assets.colorRGBA(4))
-        addRect(x0, 1, bw, 1, color: assets.colorRGBA(14))
-        addRect(x0, 2, bw, 12, color: assets.colorRGBA(6))
-        addRect(x0, 14, bw, 1, color: assets.colorRGBA(14))
-        addRect(x0, 15, bw, 1, color: assets.colorRGBA(4))
-        if fullWidth { return }
+        let startX: Float = fullWidth ? 0 : 64
+        if hdMode {
+            // Sleek 2026 glassmorphic top HUD bar with glowing cyan hairline border
+            addRect(startX, 0, 320 - startX, 16, color: SIMD4<Float>(0.03, 0.05, 0.11, 0.76))
+            addRect(startX, 15.3, 320 - startX, 0.7, color: SIMD4<Float>(0.22, 0.74, 0.98, 0.55))
 
-        addText(80, 0, color: assets.colorRGBA(4), text: "score")
-        addText(205, 0, color: assets.colorRGBA(4), text: "wave")
-        addText(262, 0, color: assets.colorRGBA(4), text: "hi-score")
+            let labelCol = SIMD4<Float>(0.55, 0.78, 0.98, 0.95)
+            let valCol = SIMD4<Float>(0.98, 0.99, 1.0, 1.0)
+            addRetinaText(78, 1.0, size: 6.2, color: labelCol, text: "SCORE")
+            addRetinaText(78, 7.2, size: 8.6, color: valCol, text: "\(game.score)")
 
-        let sc = "\(game.score)"
-        addText(max(66, 112 - Float(sc.count) * 8), 7, color: assets.colorRGBA(15), text: sc)
-        addText(218, 7, color: assets.colorRGBA(15), text: "\(game.wave + 1)")
-        addText(262, 7, color: assets.colorRGBA(15), text: "\(game.highScore)")
+            addRetinaText(208, 1.0, size: 6.2, color: labelCol, text: "WAVE")
+            addRetinaText(214, 7.2, size: 8.6, color: SIMD4<Float>(1.0, 0.92, 0.45, 1.0), text: "\(game.wave + 1)")
 
-        if game.lives > 1 {
-            for i in 0..<min(Int(game.lives - 1), 7) {
-                _ = addGlyph(Float(172 - i * 8), 3, color: assets.colorRGBA(9), ch: 0x7B)
+            addRetinaText(260, 1.0, size: 6.2, color: labelCol, text: "HI-SCORE")
+            addRetinaText(260, 7.2, size: 8.6, color: valCol, text: "\(game.highScore)")
+
+            // Crisp vector green delta-lander life icons
+            for i in 0..<min(game.lives, 8) {
+                let lx = Float(168 - i * 9)
+                addTri2D(lx, 8.0, lx + 6.5, 4.0, lx + 6.5, 12.0, color: SIMD4<Float>(0.18, 0.92, 0.36, 1.0))
+                addTri2D(lx + 1.5, 8.0, lx + 6.5, 5.2, lx + 6.5, 8.0, color: SIMD4<Float>(0.55, 1.0, 0.68, 1.0))
             }
-        }
-        for i in 0..<min(Int(game.missiles), 8) {
-            _ = addGlyph(Float(200 - i * 8), 3, color: assets.colorRGBA(3), ch: 0x7F)
+            // Crisp vector red homing missile icons
+            for i in 0..<min(Int(game.missiles), 8) {
+                let mx = 198.0 - Float(i) * 7.5
+                addTri2D(mx, 9.5, mx + 5.5, 6.2, mx + 5.5, 12.8, color: SIMD4<Float>(1.0, 0.24, 0.28, 1.0))
+                addRect(mx + 4.5, 8.5, 2.0, 2.0, color: SIMD4<Float>(1.0, 0.85, 0.25, 1.0))
+            }
+        } else {
+            addRect(startX, 0, 320 - startX, 15, color: assets.colorRGBA(14))
+            addRect(startX, 15, 320 - startX, 1, color: assets.colorRGBA(13))
+            addHudText(81, 0, color: assets.colorRGBA(13), text: "score")
+            addHudText(205, 0, color: assets.colorRGBA(13), text: "wave")
+            addHudText(264, 0, color: assets.colorRGBA(13), text: "hi-score")
+            addHudText(104, 6, color: assets.colorRGBA(15), text: "\(game.score)")
+            addHudText(218, 6, color: assets.colorRGBA(15), text: "\(game.wave + 1)")
+            addHudText(262, 6, color: assets.colorRGBA(15), text: "\(game.highScore)")
+
+            for i in 0..<min(game.lives, 8) {
+                if (game.frame & 4) == 0 || i != game.lives - 1 || game.mode != .playing {
+                    _ = addClassicGlyph(Float(172 - i * 8), 3, color: assets.colorRGBA(2), ch: 0x7E)
+                }
+            }
+            for i in 0..<min(Int(game.missiles), 8) {
+                _ = addClassicGlyph(Float(200 - i * 8), 3, color: assets.colorRGBA(3), ch: 0x7F)
+            }
         }
     }
 
-    private func buildWorldHud(game: VirusGameEngine, alpha: Float, enc: MTLRenderCommandEncoder) {
-        // Upload live 64x64 radar map + blips
-        let pal = assets.palettesU32[game.paletteIndex == 0 ? 0 : 3]
-        for i in 0..<(64 * 64) {
-            radarRgba[i] = pal[Int(game.terrain.radarMap[i] & 15)]
-        }
-        for b in game.blips {
-            let rc = VirusTerrain.worldToRadar(b.wx, b.wz)
-            if game.terrain.radarMap[rc.y * 64 + rc.x] != 0 {
-                let c = pal[Int(b.color & 15)]
-                radarRgba[rc.y * 64 + rc.x] = c
-                if rc.x + 1 < 64 { radarRgba[rc.y * 64 + rc.x + 1] = c }
+    private func updateRadarHD(game: VirusGameEngine) {
+        let terrain = game.terrain
+        let hm = terrain.heightMap
+        let tm = terrain.tileMap
+        let padLim = Int(terrain.padLimit >> 8)
+        let sweepAngle = Float(game.frame) * 0.09
+        let sweepCos = cos(sweepAngle), sweepSin = sin(sweepAngle)
+
+        // Render full 256x256 world heightmap with crisp relief shading & live infection zones!
+        // Match Virus's exact radar mapping: rx = (tx + 128) & 255, ry = (- (tz + 128)) & 255
+        for ry in 0..<256 {
+            let tz = (256 - ry - 128) & 255
+            let rowOff = tz * 256
+            let prevRowOff = ((tz - 1) & 255) * 256
+            let dy = Float(ry - 128)
+            for rx in 0..<256 {
+                let tx = (rx + 128) & 255
+                let idx = rowOff + tx
+                let tb = tm[idx]
+
+                // Check radar blackout from destroyed radar towers (same 64x64 cell visibility!)
+                if terrain.radarMap[(ry >> 2) * 64 + (rx >> 2)] == 0 {
+                    radarRgbaHD[ry * 256 + rx] = 0xEE05_0812
+                    continue
+                }
+
+                let hVal = Int(hm[idx])
+                let hPrev = Int(hm[prevRowOff + tx])
+                let slope = Float(hPrev - hVal) * 0.09
+
+                var r: Float, g: Float, b: Float
+                if tx < padLim && tz < padLim {
+                    // Bright crisp launchpad marker
+                    r = 0.86; g = 0.90; b = 0.96
+                } else if (tb & 0x20) != 0 {
+                    // Pulsing red-magenta infected zone
+                    r = 0.96; g = 0.14; b = 0.34
+                } else {
+                    let h16 = Int16(bitPattern: (UInt16(hVal) &<< 3) &+ 0xFD68)
+                    if h16 >= VirusTerrain.seaLevel {
+                        r = 0.07; g = 0.17; b = 0.48
+                    } else if h16 > VirusTerrain.shoreLevel {
+                        r = 0.78; g = 0.72; b = 0.28
+                    } else {
+                        let elevNorm = min(1.0, max(0.0, Float(VirusTerrain.shoreLevel - h16) / 480.0))
+                        r = 0.12 + elevNorm * 0.34 + slope
+                        g = 0.44 + elevNorm * 0.34 + slope
+                        b = 0.16 + elevNorm * 0.10 + slope * 0.5
+                    }
+                }
+
+                // Subtle rotating tactical sonar sweep cone
+                let dx = Float(rx - 128)
+                let dist = sqrt(dx * dx + dy * dy)
+                if dist > 2.0 && dist < 126.0 {
+                    let dotS = (dx * sweepCos + dy * sweepSin) / dist
+                    let crossS = (dx * sweepSin - dy * sweepCos) / dist
+                    if dotS > 0.82 && crossS > 0.0 {
+                        let glow = (dotS - 0.82) / 0.18 * 0.28
+                        g = min(1.0, g + glow)
+                        b = min(1.0, b + glow * 0.8)
+                    }
+                }
+
+                let ri = UInt32(max(0, min(255, Int(r * 255))))
+                let gi = UInt32(max(0, min(255, Int(g * 255))))
+                let bi = UInt32(max(0, min(255, Int(b * 255))))
+                radarRgbaHD[ry * 256 + rx] = 0xE800_0000 | (bi << 16) | (gi << 8) | ri
             }
         }
-        radarRgba.withUnsafeBytes { raw in
-            radarTexture.replace(region: MTLRegionMake2D(0, 0, 64, 64), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 64 * 4)
+
+        // Bold high-contrast tactical radar spots (dark outline + vivid glowing core)
+        let pal = assets.palettesU32[0]
+        let playerRx = Int((UInt16(bitPattern: game.landerX) &+ 0x8000) >> 8) & 255
+        let playerRy = Int((0 &- (UInt16(bitPattern: game.landerZ) &+ 0x8000)) >> 8) & 255
+
+        for b in game.blips {
+            let rx = Int((b.wx &+ 0x8000) >> 8) & 255
+            let ry = Int((0 &- (b.wz &+ 0x8000)) >> 8) & 255
+            if terrain.radarMap[(ry >> 2) * 64 + (rx >> 2)] == 0 { continue }
+
+            let isPlayer = (abs(rx - playerRx) <= 1 && abs(ry - playerRy) <= 1 && b.color == 15)
+            // Boost enemy colors to crisp high-visibility tactical markers (bright red/orange/yellow/white)
+            let rawCol = pal[Int(b.color & 15)] | 0xFF00_0000
+            let coreCol: UInt32 = isPlayer ? 0xFFFF_FFFF : (b.color == 0 ? 0xFF22_33FF : rawCol)
+            let ringCol: UInt32 = 0xFF04_060E
+
+            if isPlayer {
+                // Crisp 11x11 player diamond + crosshair
+                for oy in (-5)...5 {
+                    for ox in (-5)...5 {
+                        let md = abs(ox) + abs(oy)
+                        if md <= 5 {
+                            let px = (rx + ox) & 255
+                            let py = (ry + oy) & 255
+                            radarRgbaHD[py * 256 + px] = (md <= 3) ? coreCol : ringCol
+                        }
+                    }
+                }
+            } else {
+                // Bold 11x11 circular enemy spot with dark contrast border + bright core
+                for oy in (-5)...5 {
+                    for ox in (-5)...5 {
+                        let d2 = ox * ox + oy * oy
+                        if d2 <= 25 {
+                            let px = (rx + ox) & 255
+                            let py = (ry + oy) & 255
+                            if d2 <= 13 {
+                                radarRgbaHD[py * 256 + px] = coreCol
+                            } else {
+                                radarRgbaHD[py * 256 + px] = ringCol
+                            }
+                        }
+                    }
+                }
+            }
         }
-        drawTexturedRect(enc: enc, texture: radarTexture, x: 0, y: 0, w: 64, h: 64, tint: SIMD4<Float>(1, 1, 1, 1))
+
+        radarRgbaHD.withUnsafeBytes { raw in
+            radarTextureHD.replace(region: MTLRegionMake2D(0, 0, 256, 256), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 256 * 4)
+        }
+    }
+
+    private func buildWorldHud(game: VirusGameEngine, alpha a: Float, enc: MTLRenderCommandEncoder) {
+        if hdMode {
+            updateRadarHD(game: game)
+            drawTexturedRect(enc: enc, texture: radarTextureHD, x: 0, y: 0, w: 64, h: 64, tint: SIMD4<Float>(1, 1, 1, 0.94), linear: true)
+            // Sleek cyan bezel around tactical HD radar
+            addRect(0, 63.3, 64, 0.7, color: SIMD4<Float>(0.22, 0.74, 0.98, 0.65))
+            addRect(63.3, 0, 0.7, 64, color: SIMD4<Float>(0.22, 0.74, 0.98, 0.65))
+        } else {
+            let pal = assets.palettesU32[game.paletteIndex == 0 ? 0 : 3]
+            for i in 0..<(64 * 64) {
+                radarRgba[i] = pal[Int(game.terrain.radarMap[i] & 15)]
+            }
+            for b in game.blips {
+                let rc = VirusTerrain.worldToRadar(b.wx, b.wz)
+                if game.terrain.radarMap[rc.y * 64 + rc.x] != 0 {
+                    let c = pal[Int(b.color & 15)]
+                    radarRgba[rc.y * 64 + rc.x] = c
+                    if rc.x + 1 < 64 { radarRgba[rc.y * 64 + rc.x + 1] = c }
+                }
+            }
+            radarRgba.withUnsafeBytes { raw in
+                radarTexture.replace(region: MTLRegionMake2D(0, 0, 64, 64), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 64 * 4)
+            }
+            drawTexturedRect(enc: enc, texture: radarTexture, x: 0, y: 0, w: 64, h: 64, tint: SIMD4<Float>(1, 1, 1, 1), linear: false)
+        }
 
         addHudBar(game: game, fullWidth: false)
 
-        // Fuel bar (orange)
+        // Fuel bar (amber-orange) & Altitude bar (emerald-cyan)
         var showFuel = game.fuel > 0
         if game.landerAirborne && game.fuel <= 0x02AA {
             showFuel = game.fuel < 0x0155 ? (game.frame & 2) == 0 : (game.frame & 4) == 0
         }
-        if showFuel {
-            addRect(64, 17, Float(game.fuel >> 4), 2, color: assets.colorRGBA(11))
-        }
-        // Altitude bar (green)
-        let altRaw = (Int32(VirusTerrain.seaLevel) - Int32(game.landerY)) >> 7
-        if altRaw >= 0 {
-            addRect(64, 20, Float(min(altRaw, 250)), 2, color: assets.colorRGBA(2))
+        if hdMode {
+            addRect(65, 17.5, 250, 2.5, color: SIMD4<Float>(0.02, 0.04, 0.08, 0.65))
+            if showFuel {
+                let fw = min(250.0, Float(game.fuel >> 4))
+                let fCol = game.fuel <= 0x02AA ? SIMD4<Float>(1.0, 0.25, 0.18, 1.0) : SIMD4<Float>(1.0, 0.64, 0.16, 1.0)
+                addRect(65, 17.5, fw, 2.5, color: fCol)
+            }
+            let altRaw = (Int32(VirusTerrain.seaLevel) - Int32(game.landerY)) >> 7
+            addRect(65, 21.0, 250, 2.0, color: SIMD4<Float>(0.02, 0.04, 0.08, 0.55))
+            if altRaw >= 0 {
+                addRect(65, 21.0, Float(min(altRaw, 250)), 2.0, color: SIMD4<Float>(0.20, 0.94, 0.58, 1.0))
+            }
+        } else {
+            if showFuel {
+                addRect(64, 17, Float(game.fuel >> 4), 2, color: assets.colorRGBA(11))
+            }
+            let altRaw = (Int32(VirusTerrain.seaLevel) - Int32(game.landerY)) >> 7
+            if altRaw >= 0 {
+                addRect(64, 20, Float(min(altRaw, 250)), 2, color: assets.colorRGBA(2))
+            }
         }
 
         // Floating 3D score popups
-        let a = game.paused ? 1.0 : alpha
         let camXf = lerpWrap16(game.prevCamX, game.camX, a)
         let camYf = lerpWrap16(game.prevCamY, game.camY, a)
         let camZf = lerpWrap16(game.prevCamZ, game.camZ, a)
@@ -815,36 +2013,40 @@ final class MetalRenderer {
             if rel.z > 200 && rel.z < 5000 {
                 let sx = (rel.x * 256.0) / rel.z + 160.0
                 let sy = (rel.y * 256.0) / rel.z + 86.0
-                addText(sx, sy, color: assets.colorRGBA(15), text: "\(p.value)")
+                addHudText(sx, sy, size: 8.6, color: SIMD4<Float>(1, 0.96, 0.55, 1), text: "+\(p.value)")
             }
         }
 
         // Mode banners
         if game.paused {
-            addRect(114, 86, 92, 22, color: SIMD4<Float>(0, 0, 0, 0.72))
-            addText(134, 92, color: assets.colorRGBA(15), text: "PAUSED")
+            addRect(114, 86, 92, 22, color: SIMD4<Float>(0.02, 0.04, 0.10, 0.80))
+            addHudText(134, 92, color: SIMD4<Float>(1, 1, 1, 1), text: "PAUSED")
         } else if game.mode == .waveClear {
-            addRect(68, 66, 184, 110, color: SIMD4<Float>(0, 0, 0, 0.78))
-            addText(84, 74, color: assets.colorRGBA(15), text: "Attack Wave \(game.wave) Completed")
-            addText(88, 98, color: assets.colorRGBA(3), text: "Infected:   \(game.tallyInfected)")
-            addText(88, 112, color: assets.colorRGBA(2), text: "Uninfected: \(game.tallyUninfected)")
-            addText(88, 132, color: assets.colorRGBA(7), text: "Bonus:      \(game.tallyBonus)")
+            addRect(66, 66, 188, 110, color: SIMD4<Float>(0.02, 0.04, 0.10, 0.84))
+            addHudText(82, 74, color: SIMD4<Float>(1, 1, 1, 1), text: "Attack Wave \(game.wave) Completed")
+            addHudText(88, 98, color: SIMD4<Float>(1.0, 0.30, 0.35, 1), text: "Infected:   \(game.tallyInfected)")
+            addHudText(88, 112, color: SIMD4<Float>(0.25, 0.95, 0.45, 1), text: "Uninfected: \(game.tallyUninfected)")
+            addHudText(88, 132, color: SIMD4<Float>(1.0, 0.90, 0.32, 1), text: "Bonus:      \(game.tallyBonus)")
             if game.tallyRemaining <= 0 {
-                addText(76, 158, color: assets.colorRGBA(15), text: "<Press SPACE or CLICK>")
+                addHudText(76, 158, color: SIMD4<Float>(1, 1, 1, 1), text: "<Press SPACE or CLICK>")
             }
         } else if game.mode == .gameOver || (game.mode == .dying && game.lives <= 1 && game.modeTimer >= 16) {
-            addRect(108, 88, 104, 24, color: SIMD4<Float>(0, 0, 0, 0.72))
-            addText(128, 96, color: assets.colorRGBA(15), text: "GAME OVER")
+            addRect(108, 88, 104, 24, color: SIMD4<Float>(0.02, 0.04, 0.10, 0.82))
+            addHudText(128, 96, color: SIMD4<Float>(1, 0.30, 0.25, 1), text: "GAME OVER")
             if game.mode == .gameOver {
-                addText(76, 174, color: assets.colorRGBA(15), text: "<Press SPACE or CLICK>")
+                addHudText(76, 174, color: SIMD4<Float>(1, 1, 1, 1), text: "<Press SPACE or CLICK>")
             }
         } else if game.demoMode {
-            addText(114, 188, color: assets.colorRGBA(7), text: "DEMO - CLICK TO PLAY")
+            if hdMode {
+                addRect(94, 184, 132, 13, color: SIMD4<Float>(0.02, 0.04, 0.10, 0.68))
+                addRetinaText(110, 186.5, size: 7.8, color: SIMD4<Float>(1.0, 0.92, 0.32, 1.0), text: "DEMO - CLICK TO PLAY")
+            } else {
+                addHudText(114, 188, color: assets.colorRGBA(7), text: "DEMO - CLICK TO PLAY")
+            }
         }
     }
 
-    private func drawTexturedFullscreen(enc: MTLRenderCommandEncoder, texture: MTLTexture, tint: SIMD4<Float>, aspect: Float) {
-        // Maintain crisp 4:3 aspect letterboxing for the original 320x200 title art
+    private func drawTexturedFullscreen(enc: MTLRenderCommandEncoder, texture: MTLTexture, tint: SIMD4<Float>, aspect: Float, useTitleHD: Bool) {
         let targetAspect: Float = 4.0 / 3.0
         var sx: Float = 1.0, sy: Float = 1.0
         if aspect > targetAspect { sx = targetAspect / aspect } else { sy = aspect / targetAspect }
@@ -856,14 +2058,14 @@ final class MetalRenderer {
             Vertex2D(pos: SIMD2<Float>(sx, -sy), uv: SIMD2<Float>(1, 1), color: tint),
             Vertex2D(pos: SIMD2<Float>(-sx, -sy), uv: SIMD2<Float>(0, 1), color: tint),
         ]
-        enc.setRenderPipelineState(pipeline2DTex)
+        enc.setRenderPipelineState(useTitleHD ? pipelineTitleHD : pipeline2DTex)
         enc.setDepthStencilState(depthState2D)
         enc.setFragmentTexture(texture, index: 0)
         enc.setVertexBytes(quad, length: MemoryLayout<Vertex2D>.stride * quad.count, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
     }
 
-    private func drawTexturedRect(enc: MTLRenderCommandEncoder, texture: MTLTexture, x: Float, y: Float, w: Float, h: Float, tint: SIMD4<Float>) {
+    private func drawTexturedRect(enc: MTLRenderCommandEncoder, texture: MTLTexture, x: Float, y: Float, w: Float, h: Float, tint: SIMD4<Float>, linear: Bool) {
         let p0 = toNdc(x, y), p1 = toNdc(x + w, y)
         let p2 = toNdc(x + w, y + h), p3 = toNdc(x, y + h)
         let quad: [Vertex2D] = [
@@ -874,7 +2076,7 @@ final class MetalRenderer {
             Vertex2D(pos: p2, uv: SIMD2<Float>(1, 1), color: tint),
             Vertex2D(pos: p3, uv: SIMD2<Float>(0, 1), color: tint),
         ]
-        enc.setRenderPipelineState(pipeline2DTex)
+        enc.setRenderPipelineState(linear ? pipeline2DTexLinear : pipeline2DTex)
         enc.setDepthStencilState(depthState2D)
         enc.setFragmentTexture(texture, index: 0)
         enc.setVertexBytes(quad, length: MemoryLayout<Vertex2D>.stride * quad.count, index: 0)
@@ -900,6 +2102,17 @@ final class MetalRenderer {
                 if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
                     enc.setVertexBuffer(buf, offset: 0, index: 0)
                     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: verts2DFont.count)
+                }
+            }
+        }
+        if !verts2DRetinaFont.isEmpty {
+            enc.setRenderPipelineState(pipeline2DTexLinear)
+            enc.setDepthStencilState(depthState2D)
+            enc.setFragmentTexture(retinaFont.texture, index: 0)
+            verts2DRetinaFont.withUnsafeBytes { raw in
+                if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
+                    enc.setVertexBuffer(buf, offset: 0, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: verts2DRetinaFont.count)
                 }
             }
         }
