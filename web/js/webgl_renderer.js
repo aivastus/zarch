@@ -119,8 +119,9 @@ float henyeyGreenstein(float cosTheta, float g) {
 }
 
 vec3 evaluateAtmosphere(vec3 rayDir, vec3 sunDir) {
-  float upness = max(-rayDir.y, 0.0);
-  float airmass = 1.0 / (upness + 0.085);
+  float below = max(rayDir.y, 0.0);
+  float smoothAlt = sqrt(rayDir.y * rayDir.y + 0.0020);
+  float airmass = 1.0 / (smoothAlt + 0.085);
   vec3 betaR = vec3(0.038, 0.095, 0.245);
   vec3 zenithDeep = vec3(0.006, 0.011, 0.036);
   vec3 rayleigh = zenithDeep + betaR * (1.0 - exp(-0.15 * airmass));
@@ -128,11 +129,13 @@ vec3 evaluateAtmosphere(vec3 rayDir, vec3 sunDir) {
   vec3 mieSun = normalize(vec3(sunDir.x * 0.95, -0.055, 0.82));
   float cosTheta = dot(rayDir, mieSun);
   float miePhase = henyeyGreenstein(cosTheta, 0.68);
-  vec3 mieGlow = vec3(0.95, 0.42, 0.22) * miePhase * exp(-upness * 5.8) * 0.44;
+  vec3 mieGlow = vec3(0.95, 0.42, 0.22) * miePhase * exp(-smoothAlt * 5.8) * 0.44;
 
-  float limb = exp(-upness * 16.0);
+  float limb = exp(-smoothAlt * 14.0);
   vec3 limbTint = vec3(0.085, 0.058, 0.115) * limb;
-  return rayleigh + mieGlow + limbTint;
+  vec3 col = rayleigh + mieGlow + limbTint;
+  // Smoothly fade below the planetary horizon into deep midnight space (no horizontal seam on menu screen!)
+  return mix(col, zenithDeep * 1.25, smoothstep(0.0, 0.36, below));
 }
 
 vec3 applyAerialPerspective(vec3 lit, vec3 camPos, float worldElev, float camY, vec3 sunDir, vec4 fogParams, float dim) {
@@ -1163,6 +1166,9 @@ export class WebGLVirusRenderer {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.shadowTex, 0);
     gl.drawBuffers([gl.NONE]);
     gl.readBuffer(gl.NONE);
+    gl.depthMask(true);
+    gl.clearDepth(1.0);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     // Offscreen HDR + 5-mip Dual-Kawase Bloom targets (lazily sized to canvas)
@@ -1624,12 +1630,13 @@ export class WebGLVirusRenderer {
       expPos = [ep[0], ep[1], ep[2], game.flashLightIntensity * 1.8];
     }
 
-    const isWorldDim = !(game.mode === 2 || game.mode === 3);
+    const isWorldDim = !(game.mode === 1 || game.mode === 2 || game.mode === 3);
+    const isMenuLander = (game.mode === 1);
     const sunRaw = [0.52, -0.69, -0.50];
     const sunLen = Math.hypot(sunRaw[0], sunRaw[1], sunRaw[2]);
     const sunVec = [sunRaw[0] / sunLen, sunRaw[1] / sunLen, sunRaw[2] / sunLen];
     const lightViewProj = this.makeLightViewProj(sunVec, camXf, camYf, camZf);
-    const doShadowMap = this.hdMode && this.softShadows && game.mode !== 1;
+    const doShadowMap = this.hdMode && this.softShadows && !isMenuLander;
 
     const U = {
       viewProj,
@@ -1637,8 +1644,8 @@ export class WebGLVirusRenderer {
       sunDir: [sunVec[0], sunVec[1], sunVec[2], skyScrollInterp],
       fogColor: this.hdMode ? [0.075, 0.115, 0.22, 1.0] : [0.015, 0.02, 0.05, 1.0],
       fogParams: [
-        this.hdMode ? 5200.0 : (this.extendedHorizon ? 4200.0 : 2800.0),
-        this.hdMode ? 11800.0 : (this.extendedHorizon ? 8400.0 : 4600.0),
+        isMenuLander ? 28000.0 : (this.hdMode ? 5200.0 : (this.extendedHorizon ? 4200.0 : 2800.0)),
+        isMenuLander ? 64000.0 : (this.hdMode ? 11800.0 : (this.extendedHorizon ? 8400.0 : 4600.0)),
         this.zarchLighting ? 1.0 : 0.0,
         timeSec,
       ],
@@ -1667,6 +1674,8 @@ export class WebGLVirusRenderer {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       }
       gl.viewport(0, 0, w, h);
+      gl.colorMask(true, true, true, true);
+      gl.depthMask(true);
       gl.clearColor(0.012, 0.016, 0.042, 1.0);
       gl.clearDepth(1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -1699,6 +1708,8 @@ export class WebGLVirusRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, w, h);
     if (!usesHDR3D || this.hasHDRFloat) {
+      gl.colorMask(true, true, true, true);
+      gl.depthMask(true);
       gl.clearColor(0.012, 0.016, 0.042, 1.0);
       gl.clearDepth(1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);

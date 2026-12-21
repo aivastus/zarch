@@ -216,10 +216,11 @@ inline float henyeyGreenstein(float cosTheta, float g) {
 }
 
 inline float3 evaluateAtmosphere(float3 rayDir, float3 sunDir) {
-    // Virus Y points DOWN -> upness is -rayDir.y
-    float upness = max(-rayDir.y, 0.0);
+    // Virus Y points DOWN -> smooth altitude across planetary horizon (no sharp horizontal crease on menu screen)
+    float below = max(rayDir.y, 0.0);
+    float smoothAlt = sqrt(rayDir.y * rayDir.y + 0.0020);
     // Chapman-like optical airmass: dense twilight glow near horizon, cosmic deep indigo at zenith
-    float airmass = 1.0 / (upness + 0.085);
+    float airmass = 1.0 / (smoothAlt + 0.085);
 
     // Wavelength-dependent Rayleigh scattering (lambda^-4 -> rich twilight sapphire / deep indigo)
     float3 betaR = float3(0.038, 0.095, 0.245);
@@ -230,13 +231,14 @@ inline float3 evaluateAtmosphere(float3 rayDir, float3 sunDir) {
     float3 mieSun = normalize(float3(sunDir.x * 0.95, -0.055, 0.82));
     float cosTheta = dot(rayDir, mieSun);
     float miePhase = henyeyGreenstein(cosTheta, 0.68);
-    float3 mieGlow = float3(0.95, 0.42, 0.22) * miePhase * exp(-upness * 5.8) * 0.44;
+    float3 mieGlow = float3(0.95, 0.42, 0.22) * miePhase * exp(-smoothAlt * 5.8) * 0.44;
 
     // Subtle warm violet-rose twilight belt right along the planetary limb
-    float limb = exp(-upness * 16.0);
+    float limb = exp(-smoothAlt * 14.0);
     float3 limbTint = float3(0.085, 0.058, 0.115) * limb;
 
-    return rayleigh + mieGlow + limbTint;
+    float3 col = rayleigh + mieGlow + limbTint;
+    return mix(col, zenithDeep * 1.25, smoothstep(0.0, 0.36, below));
 }
 
 inline float3 applyAerialPerspective(
@@ -1908,10 +1910,11 @@ final class MetalRenderer {
             expPos = SIMD4<Float>(ep.x, ep.y, ep.z, game.flashLightIntensity * 1.8)
         }
 
-        let isWorldDim = !(game.mode == .playing || game.mode == .dying)
+        let isMenuLander = (game.mode == .menuLander)
+        let isWorldDim = !(isMenuLander || game.mode == .playing || game.mode == .dying)
         let sunVec = simd_normalize(SIMD3<Float>(0.52, -0.69, -0.50))
         let lightVP = makeLightViewProj(sunDir: sunVec, camX: camXf, camY: camYf, camZ: camZf)
-        let doShadowMap = hdMode && softShadows && game.mode != .menuLander
+        let doShadowMap = hdMode && softShadows && !isMenuLander
 
         var uniforms = Uniforms3D(
             viewProj: viewProj,
@@ -1919,8 +1922,8 @@ final class MetalRenderer {
             sunDir: SIMD4<Float>(sunVec.x, sunVec.y, sunVec.z, skyScrollInterp),
             fogColor: hdMode ? SIMD4<Float>(0.075, 0.115, 0.22, 1.0) : SIMD4<Float>(0.015, 0.02, 0.05, 1.0),
             fogParams: SIMD4<Float>(
-                hdMode ? 5200.0 : (extendedHorizon ? 4200.0 : 2800.0),
-                hdMode ? 11800.0 : (extendedHorizon ? 8400.0 : 4600.0),
+                isMenuLander ? 28000.0 : (hdMode ? 5200.0 : (extendedHorizon ? 4200.0 : 2800.0)),
+                isMenuLander ? 64000.0 : (hdMode ? 11800.0 : (extendedHorizon ? 8400.0 : 4600.0)),
                 zarchLighting ? 1.0 : 0.0,
                 timeSec
             ),
