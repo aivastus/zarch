@@ -26,7 +26,9 @@ open macos/build/Virus.app
 
 ### Metal 3D Enhancements & Options
 
-- **`H`** (or **View → Toggle 2026 HD Remaster**): Live-toggle between **2026 HD Metal** (52,000-triangle Catmull-Rom GPU terrain with stratified cliffs & animated PBR ocean waves, 16× subdivided 3D models with metallic/Fresnel/AO shading, dynamic thruster & explosion point lights, atmospheric twilight sky dome & starfield, soft radial volumetric glow particles, GPU edge-directed pixel-art title extrapolator, 256×256 relief radar with bold high-contrast tactical blips, and Retina CoreText HUD) and **Classic 1988** mode.
+- **`H`** (or **View → Toggle 2026 HD Remaster**): Live-toggle between **2026 HD Metal** (52,000-triangle Catmull-Rom GPU terrain, 16× subdivided PBR models, `rgba16Float` HDR + 5-mip Dual-Kawase Bloom + ACES Filmic tone mapping, 2048×2048 directional sun shadow map with 16-tap rotated Poisson PCF soft shadows, animated PBR ocean, dynamic point lights, extrapolated pixel-art title, 256×256 relief radar, and Retina HUD) and **Classic 1988** mode.
+- **`B`** (or **View → Toggle HDR Dual-Kawase Bloom**): Toggle HDR Bloom ON/OFF live.
+- **`G`** (or **View → Toggle 2048×2048 Soft Shadow Map**): Toggle real-time directional PCF soft shadows ON/OFF live.
 - **`V`** (or **View → Toggle Extended 3D Horizon**): In Classic mode, switch between 36×36 GPU horizon and classic 10×10 Amiga carpet.
 - **`L`** (or **View → Toggle Zarch Directional Lighting**): In Classic mode, switch between sunlit hemisphere 3D shading and pure flat Amiga palette colors.
 - Offscreen Metal GPU verification render:

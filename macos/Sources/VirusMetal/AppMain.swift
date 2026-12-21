@@ -148,6 +148,9 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
             case 11: // B: toggle HDR Dual-Kawase Bloom
                 renderer.hdrBloom.toggle()
                 updateWindowTitle()
+            case 5: // G: toggle 2048x2048 Soft Shadow Map
+                renderer.softShadows.toggle()
+                updateWindowTitle()
             case 4: // H: toggle 2026 HD High-Poly Metal vs Classic 1988
                 renderer.hdMode.toggle()
                 updateWindowTitle()
@@ -179,8 +182,9 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
         let gpTag = gamepad.connectedName.map { " · \($0)" } ?? ""
         let cheatTag = game.cheatInfiniteLives ? " · CHEAT: INF LIVES/MISSILES" : ""
         if renderer.hdMode {
-            let bloomTag = renderer.hdrBloom ? "HDR Bloom · ACES" : "ACES"
-            window?.title = "Virus (Zarch) — Metal 2026 HD [\(bloomTag) · 4×MSAA\(gpTag)\(cheatTag)]"
+            let bloomTag = renderer.hdrBloom ? "HDR Bloom" : "ACES"
+            let shadTag = renderer.softShadows ? " · Soft Shadows" : ""
+            window?.title = "Virus (Zarch) — Metal 2026 HD [\(bloomTag)\(shadTag) · 4×MSAA\(gpTag)\(cheatTag)]"
         } else {
             let h = renderer.extendedHorizon ? "36×36 Horizon" : "Classic 10×10"
             let l = renderer.zarchLighting ? "Zarch 3D Lit" : "Amiga Flat"
@@ -345,6 +349,7 @@ final class VirusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let viewMenu = NSMenu(title: "View")
         viewMenu.addItem(withTitle: "Toggle 2026 HD Remaster (H)", action: #selector(menuHDMode), keyEquivalent: "h")
         viewMenu.addItem(withTitle: "Toggle HDR Dual-Kawase Bloom (B)", action: #selector(menuBloom), keyEquivalent: "b")
+        viewMenu.addItem(withTitle: "Toggle 2048×2048 Soft Shadow Map (G)", action: #selector(menuShadows), keyEquivalent: "g")
         viewMenu.addItem(NSMenuItem.separator())
         viewMenu.addItem(withTitle: "Toggle Extended 3D Horizon (V)", action: #selector(menuHorizon), keyEquivalent: "v")
         viewMenu.addItem(withTitle: "Toggle Zarch Directional Lighting (L)", action: #selector(menuLighting), keyEquivalent: "l")
@@ -364,6 +369,7 @@ final class VirusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     @objc private func menuMouse() { metalView.toggleMouseGrab() }
     @objc private func menuHDMode() { renderer.hdMode.toggle(); metalView.updateWindowTitle() }
     @objc private func menuBloom() { renderer.hdrBloom.toggle(); metalView.updateWindowTitle() }
+    @objc private func menuShadows() { renderer.softShadows.toggle(); metalView.updateWindowTitle() }
     @objc private func menuHorizon() { renderer.extendedHorizon.toggle(); metalView.updateWindowTitle() }
     @objc private func menuLighting() { renderer.zarchLighting.toggle(); metalView.updateWindowTitle() }
     @objc private func menuFullscreen() { window.toggleFullScreen(nil) }

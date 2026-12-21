@@ -24,6 +24,7 @@ struct Vertex2D {
 
 struct Uniforms3D {
     var viewProj: simd_float4x4
+    var lightViewProj: simd_float4x4
     var sunDir: SIMD4<Float>
     var fogColor: SIMD4<Float>
     var fogParams: SIMD4<Float>     // x=start, y=end, z=lightingMix (0=flat, 1=lit), w=time
@@ -33,6 +34,7 @@ struct Uniforms3D {
     var flashCol: SIMD4<Float>      // rgb = explosion amber, w = radius
     var terrainInfo: SIMD4<Float>   // x = centerTx, y = centerTz, z = fracX, w = fracZ
     var cameraInfo: SIMD4<Float>    // x = camY, y = padLimitTiles (9 or 10), z = aspect, w = paletteDim (1.0 or 0.7)
+    var shadowParams: SIMD4<Float>  // x = enabled (0/1), y = invShadowRes (1/2048), z = pcfRadiusTexels, w = shadowStrength
 }
 
 private let metalShaderSource = """
@@ -72,6 +74,7 @@ struct ParticleVertexHD {
 
 struct Uniforms3D {
     float4x4 viewProj;
+    float4x4 lightViewProj;
     float4 sunDir;
     float4 fogColor;
     float4 fogParams;
@@ -81,6 +84,7 @@ struct Uniforms3D {
     float4 flashCol;
     float4 terrainInfo;
     float4 cameraInfo;
+    float4 shadowParams;
 };
 
 // ============================================================================
@@ -91,6 +95,72 @@ inline float hash21(float2 p) {
     p = fract(p * float2(123.34, 456.21));
     p += dot(p, p + 45.32);
     return fract(p.x * p.y);
+}
+
+// Jimenez SIGGRAPH 2014 Interleaved Gradient Noise (fast low-discrepancy per-pixel rotation)
+inline float interleavedGradientNoise(float2 pos) {
+    float3 magic = float3(0.06711056, 0.00583715, 52.9829189);
+    return fract(magic.z * fract(dot(pos, magic.xy)));
+}
+
+// 16-tap Poisson Disk PCF Soft Shadow sampling with per-pixel IGN rotation & normal-offset bias
+inline float sampleShadowPCF(
+    depth2d<float> shadowMap,
+    float4x4 lightVP,
+    float3 camPos,
+    float3 N,
+    float3 L,
+    float2 fragXY,
+    float4 shadowParams
+) {
+    if (shadowParams.x < 0.5) return 1.0;
+
+    // Slope-scaled normal offset eliminates self-shadowing acne while keeping crisp contact shadows
+    float ndl = max(dot(N, L), 0.0);
+    float normalBias = mix(34.0, 12.0, ndl);
+    float4 lClip = lightVP * float4(camPos + N * normalBias, 1.0);
+    float3 lNdc = lClip.xyz / max(lClip.w, 1e-5);
+
+    float2 uv = float2(lNdc.x * 0.5 + 0.5, 0.5 - lNdc.y * 0.5);
+    float z = lNdc.z;
+
+    if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99 || z <= 0.0 || z >= 1.0) {
+        return 1.0;
+    }
+
+    // Smooth fadeout along the outer 8% of the shadow frustum (no hard square edge!)
+    float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    float edgeFade = smoothstep(0.01, 0.09, edgeDist);
+
+    constexpr sampler shadowSamp(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::less_equal);
+
+    // 16-tap Poisson Disk offsets
+    const float2 poisson16[16] = {
+        float2(-0.94201624, -0.39906216), float2( 0.94558609, -0.76890725),
+        float2(-0.09418410, -0.92938870), float2( 0.34495938,  0.29387760),
+        float2(-0.91588581,  0.45771432), float2(-0.81544232, -0.87912464),
+        float2(-0.38277543,  0.27676845), float2( 0.97484398,  0.75648379),
+        float2( 0.44323325, -0.97511554), float2( 0.53742981, -0.47373420),
+        float2(-0.26496911, -0.41893023), float2( 0.79197514,  0.19090188),
+        float2(-0.24188840,  0.99706507), float2(-0.81409955,  0.91437590),
+        float2( 0.19984126,  0.78641367), float2( 0.14383161, -0.14100790)
+    };
+
+    float angle = interleavedGradientNoise(fragXY) * 6.2831853;
+    float s = sin(angle), c = cos(angle);
+    float2x2 rot = float2x2(float2(c, s), float2(-s, c));
+    float radius = shadowParams.y * shadowParams.z;
+    float depthBias = mix(0.0018, 0.0005, ndl);
+
+    float lit = 0.0;
+    for (int i = 0; i < 16; i++) {
+        float2 off = (rot * poisson16[i]) * radius;
+        lit += shadowMap.sample_compare(shadowSamp, uv + off, z - depthBias);
+    }
+    lit *= (1.0 / 16.0);
+
+    float shadowFactor = mix(1.0 - shadowParams.w, 1.0, lit);
+    return mix(1.0, shadowFactor, edgeFade);
 }
 
 inline float noise2D(float2 p) {
@@ -323,11 +393,28 @@ vertex OutTerrainHD vertex_terrain_hd(
     return out;
 }
 
+vertex float4 vertex_terrain_shadow(
+    const device HdTerrainGridVertex* verts [[buffer(0)]],
+    constant Uniforms3D& u [[buffer(1)]],
+    texture2d<float> heightTex [[texture(0)]],
+    uint vid [[vertex_id]]
+) {
+    HdTerrainGridVertex v = verts[vid];
+    float tileX = u.terrainInfo.x + v.tileOffset.x;
+    float tileZ = u.terrainInfo.y + v.tileOffset.y;
+    float h = sampleHeightBicubic(heightTex, tileX, tileZ, u.cameraInfo.y);
+    float rx = v.tileOffset.x * 256.0 - u.terrainInfo.z;
+    float rz = v.tileOffset.y * 256.0 - u.terrainInfo.w + 3584.0;
+    float3 camPos = float3(rx, h - u.cameraInfo.x, rz);
+    return u.lightViewProj * float4(camPos, 1.0);
+}
+
 fragment float4 fragment_terrain_hd(
     OutTerrainHD in [[stage_in]],
     constant Uniforms3D& u [[buffer(1)]],
     texture2d<float> metaTex [[texture(0)]],
-    texture2d<float> padTex [[texture(1)]]
+    texture2d<float> padTex [[texture(1)]],
+    depth2d<float> shadowMap [[texture(2)]]
 ) {
     constexpr sampler wrapLin(mag_filter::linear, min_filter::linear, address::repeat);
     constexpr sampler wrapNear(mag_filter::nearest, min_filter::nearest, address::repeat);
@@ -451,15 +538,20 @@ fragment float4 fragment_terrain_hd(
         roughness = mix(roughness, 0.28, infMask);
     }
 
-    // Main Sunlight + Hemisphere Ambient GI + Specular
+    // Main Sunlight + 16-Tap Rotated Poisson PCF Soft Shadows + Hemisphere Ambient GI
+    float shadow = sampleShadowPCF(shadowMap, u.lightViewProj, in.camPos, N, L, in.pos.xy, u.shadowParams);
     float ndl = max(dot(N, L), 0.0);
     float hemi = clamp(-N.y * 0.5 + 0.5, 0.0, 1.0);
-    float3 ambient = mix(float3(0.10, 0.11, 0.16), float3(0.28, 0.34, 0.48), hemi);
-    float3 sunLight = float3(1.04, 0.98, 0.88) * ndl;
+    float3 ambient = mix(float3(0.11, 0.13, 0.20), float3(0.29, 0.36, 0.52), hemi);
+    float3 sunLight = float3(1.10, 1.02, 0.90) * ndl * shadow;
 
     float specPow = mix(12.0, 88.0, 1.0 - roughness);
-    float specAmt = pow(max(dot(N, H), 0.0), specPow) * mix(0.12, 0.65, metallic);
+    float specAmt = pow(max(dot(N, H), 0.0), specPow) * mix(0.12, 0.65, metallic) * shadow;
     float3 specCol = mix(float3(1.0), albedo, metallic) * specAmt;
+    // Also occlude water sun-glints in mountain/lander shadows!
+    if (isWater) {
+        emissive *= mix(0.45, 1.0, shadow);
+    }
 
     // Dynamic real-time point lights (Lander Thruster Flame + Explosion Flash!)
     float3 dynLight = computePointLight(in.camPos, N, V, u.thrusterPos.xyz, u.thrusterCol.rgb, u.thrusterPos.w, u.thrusterCol.w, roughness);
@@ -508,9 +600,20 @@ vertex OutModelHD vertex_model_hd(
     return out;
 }
 
+vertex float4 vertex_model_shadow(
+    const device HdModelVertex* verts [[buffer(0)]],
+    constant Uniforms3D& u [[buffer(1)]],
+    constant HdModelInstance& inst [[buffer(2)]],
+    uint vid [[vertex_id]]
+) {
+    float4 camP = inst.modelMatrix * float4(verts[vid].pos, 1.0);
+    return u.lightViewProj * camP;
+}
+
 fragment float4 fragment_model_hd(
     OutModelHD in [[stage_in]],
-    constant Uniforms3D& u [[buffer(1)]]
+    constant Uniforms3D& u [[buffer(1)]],
+    depth2d<float> shadowMap [[texture(0)]]
 ) {
     float3 N = normalize(in.normal);
     float3 V = normalize(-in.camPos);
@@ -528,15 +631,16 @@ fragment float4 fragment_model_hd(
     float roughness = in.matParams.y;
     float emissiveAmt = in.matParams.z;
 
-    // Sun diffuse + cool sky/warm ground hemisphere GI
+    // Sun diffuse + 16-Tap Rotated Poisson PCF Soft Shadows + cool sky/warm ground hemisphere GI
+    float shadow = sampleShadowPCF(shadowMap, u.lightViewProj, in.camPos, N, L, in.pos.xy, u.shadowParams);
     float ndl = max(dot(N, L), 0.0);
     float hemi = clamp(-N.y * 0.5 + 0.5, 0.0, 1.0);
-    float3 ambient = mix(float3(0.14, 0.15, 0.22), float3(0.38, 0.44, 0.56), hemi) * ao;
-    float3 sunLight = float3(1.12, 1.05, 0.94) * ndl;
+    float3 ambient = mix(float3(0.15, 0.17, 0.25), float3(0.38, 0.45, 0.58), hemi) * ao;
+    float3 sunLight = float3(1.16, 1.08, 0.96) * ndl * shadow;
 
-    // Crisp metallic specular highlight
+    // Crisp metallic specular highlight (occluded in shadow)
     float specPow = mix(10.0, 96.0, 1.0 - roughness);
-    float spec = pow(max(dot(N, H), 0.0), specPow) * mix(0.18, 1.15, metallic);
+    float spec = pow(max(dot(N, H), 0.0), specPow) * mix(0.18, 1.15, metallic) * shadow;
     float3 specCol = mix(float3(1.0), albedo * 1.15 + 0.2, metallic) * spec;
 
     // Subtle sci-fi Fresnel rim lighting (makes Lander, Rockets, & Enemies pop crisply!)
@@ -926,6 +1030,20 @@ final class MetalRenderer {
     let pipelineBloomUp: MTLRenderPipelineState
     let pipelineTonemap: MTLRenderPipelineState
 
+    // SIGGRAPH Directional Sun Shadow Map Pipelines (2048x2048 depth32Float, 1x)
+    let pipelineTerrainShadow: MTLRenderPipelineState
+    let pipelineModelShadow: MTLRenderPipelineState
+    let shadowMapTex: MTLTexture
+    let shadowMapSize: Int = 2048
+
+    struct HdDrawItem {
+        let modelIdx: Int
+        let rot: simd_float3x3?
+        let pos: SIMD3<Float>
+        let castsShadow: Bool
+    }
+    var hdDrawList: [HdDrawItem] = []
+
     let pipelineTitleHD: MTLRenderPipelineState
     let pipeline2DTexLinear: MTLRenderPipelineState
 
@@ -988,6 +1106,7 @@ final class MetalRenderer {
     // User-toggleable hardware 3D modes
     var hdMode: Bool = true            // H: 2026 HD High-Poly Metal + PBR + Retina HUD vs 1988 Classic
     var hdrBloom: Bool = true          // B: SIGGRAPH HDR Dual-Kawase Bloom + ACES Filmic Tone Mapping
+    var softShadows: Bool = true       // G: 2048x2048 Directional Sun Shadow Map + 16-Tap Poisson PCF
     var extendedHorizon: Bool = true   // V: Extended GPU horizon vs Classic 10x10 carpet
     var zarchLighting: Bool = true     // L: Directional 3D lighting vs Pure Amiga flat
     let sampleCount: Int = 4
@@ -1019,6 +1138,8 @@ final class MetalRenderer {
         let fDown = lib.makeFunction(name: "fragment_bloom_down")!
         let fUp = lib.makeFunction(name: "fragment_bloom_up")!
         let fTone = lib.makeFunction(name: "fragment_tonemap")!
+        let vTerrShad = lib.makeFunction(name: "vertex_terrain_shadow")!
+        let vModShad = lib.makeFunction(name: "vertex_model_shadow")!
 
         // Helper for creating MSAA / HDR / Post pipelines
         let msaaCount = 4
@@ -1061,6 +1182,30 @@ final class MetalRenderer {
         pipelineBloomDown = try makePipe(vPost, fDown, format: .rgba16Float, samples: 1, withDepth: false)
         pipelineBloomUp = try makePipe(vPost, fUp, format: .rgba16Float, samples: 1, withDepth: false, blend: true, pureAdd: true)
         pipelineTonemap = try makePipe(vPost, fTone, format: pixelFormat, samples: msaaCount, withDepth: true)
+
+        // Depth-only directional shadow map pipelines (2048x2048, no fragment shader!)
+        do {
+            let sdT = MTLRenderPipelineDescriptor()
+            sdT.vertexFunction = vTerrShad
+            sdT.fragmentFunction = nil
+            sdT.colorAttachments[0].pixelFormat = .invalid
+            sdT.depthAttachmentPixelFormat = .depth32Float
+            sdT.rasterSampleCount = 1
+            pipelineTerrainShadow = try device.makeRenderPipelineState(descriptor: sdT)
+
+            let sdM = MTLRenderPipelineDescriptor()
+            sdM.vertexFunction = vModShad
+            sdM.fragmentFunction = nil
+            sdM.colorAttachments[0].pixelFormat = .invalid
+            sdM.depthAttachmentPixelFormat = .depth32Float
+            sdM.rasterSampleCount = 1
+            pipelineModelShadow = try device.makeRenderPipelineState(descriptor: sdM)
+
+            let smDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: 2048, height: 2048, mipmapped: false)
+            smDesc.usage = [.renderTarget, .shaderRead]
+            smDesc.storageMode = .private
+            shadowMapTex = device.makeTexture(descriptor: smDesc)!
+        }
 
         pipelineTitleHD = try makePipe(v2, fTitleHD, blend: true)
         pipeline2DTexLinear = try makePipe(v2, f2tl, blend: true)
@@ -1182,6 +1327,45 @@ final class MetalRenderer {
             SIMD4<Float>(0, -fy, 0, 0),
             SIMD4<Float>(0, cy, q, 1),
             SIMD4<Float>(0, 0, -near * q, 0)
+        ))
+    }
+
+    /// World-texel-snapped orthographic directional sun ViewProj matrix in camera space (zero shadow edge shimmer!).
+    func makeLightViewProj(sunDir: SIMD3<Float>, camX: Float, camY: Float, camZ: Float) -> simd_float4x4 {
+        let L = simd_normalize(sunDir) // points from ground UP toward sun (L.y < 0)
+        let fwd = -L                   // direction light rays travel (downward into terrain)
+        let upRef = SIMD3<Float>(0, 0, 1)
+        let right = simd_normalize(simd_cross(upRef, fwd))
+        let up = simd_cross(fwd, right)
+
+        let halfSpan: Float = 5400.0
+        let texelWorldSize: Float = (2.0 * halfSpan) / Float(shadowMapSize)
+
+        // Snap light frustum origin to world-locked shadow texel grid so shadows never crawl while flying!
+        let worldCam = SIMD3<Float>(camX, camY, camZ)
+        let wxL = simd_dot(worldCam, right)
+        let wyL = simd_dot(worldCam, up)
+        let remX = wxL - floor(wxL / texelWorldSize) * texelWorldSize
+        let remY = wyL - floor(wyL / texelWorldSize) * texelWorldSize
+
+        let target = SIMD3<Float>(0, 200, 4200) - right * remX - up * remY
+        let eye = target + L * 7200.0
+
+        let nearL: Float = 400.0
+        let farL: Float = 15200.0
+        let invSpan: Float = 1.0 / halfSpan
+        let invDepth: Float = 1.0 / (farL - nearL)
+
+        // View * Ortho combined (Metal NDC Z in [0, 1])
+        let tx = -simd_dot(eye, right) * invSpan
+        let ty = -simd_dot(eye, up) * invSpan
+        let tz = (-simd_dot(eye, fwd) - nearL) * invDepth
+
+        return simd_float4x4(columns: (
+            SIMD4<Float>(right.x * invSpan, up.x * invSpan, fwd.x * invDepth, 0),
+            SIMD4<Float>(right.y * invSpan, up.y * invSpan, fwd.y * invDepth, 0),
+            SIMD4<Float>(right.z * invSpan, up.z * invSpan, fwd.z * invDepth, 0),
+            SIMD4<Float>(tx, ty, tz, 1)
         ))
     }
 
@@ -1386,9 +1570,14 @@ final class MetalRenderer {
         }
 
         let isWorldDim = !(game.mode == .playing || game.mode == .dying)
+        let sunVec = simd_normalize(SIMD3<Float>(0.52, -0.69, -0.50))
+        let lightVP = makeLightViewProj(sunDir: sunVec, camX: camXf, camY: camYf, camZ: camZf)
+        let doShadowMap = hdMode && softShadows && game.mode != .menuLander
+
         var uniforms = Uniforms3D(
             viewProj: viewProj,
-            sunDir: SIMD4<Float>(0.42, -0.78, -0.46, skyScrollInterp),
+            lightViewProj: lightVP,
+            sunDir: SIMD4<Float>(sunVec.x, sunVec.y, sunVec.z, skyScrollInterp),
             fogColor: hdMode ? SIMD4<Float>(0.075, 0.115, 0.22, 1.0) : SIMD4<Float>(0.015, 0.02, 0.05, 1.0),
             fogParams: SIMD4<Float>(
                 hdMode ? 5200.0 : (extendedHorizon ? 4200.0 : 2800.0),
@@ -1401,14 +1590,22 @@ final class MetalRenderer {
             flashPos: expPos,
             flashCol: SIMD4<Float>(1.0, 0.78, 0.32, 2200.0),
             terrainInfo: SIMD4<Float>(centerTx, centerTz, fracX, fracZ),
-            cameraInfo: SIMD4<Float>(camYf, Float(game.terrain.padLimit >> 8), aspect, isWorldDim ? 0.62 : 1.0)
+            cameraInfo: SIMD4<Float>(camYf, Float(game.terrain.padLimit >> 8), aspect, isWorldDim ? 0.62 : 1.0),
+            shadowParams: SIMD4<Float>(doShadowMap ? 1.0 : 0.0, 1.0 / Float(shadowMapSize), 2.8, 0.80)
         )
 
         let usesHDR3D = hdMode && (game.mode == .menuLander || game.mode == .playing || game.mode == .dying || game.mode == .waveClear || game.mode == .gameOver)
 
-        // Stage 1: Offscreen 4xMSAA rgba16Float HDR 3D Scene Pass + 5-Mip Dual-Kawase Bloom Pyramid
+        // Stage 0 & 1: 2048x2048 Directional Sun Shadow Map + Offscreen 4xMSAA rgba16Float HDR 3D Scene + 5-Mip Bloom
         if usesHDR3D {
             ensureHDRTargets(width: Int(viewportSize.width), height: Int(viewportSize.height))
+            if game.mode != .menuLander {
+                syncTerrainTexturesIfNeeded(terrain: game.terrain)
+                collectWorldEntitiesHD(game: game, alpha: a, camXf: camXf, camYf: camYf, camZf: camZf)
+                if doShadowMap {
+                    encodeShadowPass(cmd: cmd, uniforms: &uniforms)
+                }
+            }
             if let msaa = hdrMsaaTex, let res = hdrResolveTex, let dep = hdrDepthTex {
                 let hdrPass = MTLRenderPassDescriptor()
                 hdrPass.colorAttachments[0].texture = msaa
@@ -1430,10 +1627,9 @@ final class MetalRenderer {
                         let rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad)
                         drawHdModel(enc: hdrEnc, uniforms: &uniforms, modelIdx: ModelId.lander.rawValue, rot: rot, pos: SIMD3<Float>(0, 0, mz))
                     } else {
-                        syncTerrainTexturesIfNeeded(terrain: game.terrain)
                         drawSkyDomeHD(enc: hdrEnc, uniforms: &uniforms)
                         drawTerrainHD(enc: hdrEnc, uniforms: &uniforms)
-                        drawWorldEntitiesHD(enc: hdrEnc, uniforms: &uniforms, game: game, alpha: a, camXf: camXf, camYf: camYf, camZf: camZf)
+                        renderCollectedEntitiesHD(enc: hdrEnc, uniforms: &uniforms, game: game, camXf: camXf, camYf: camYf, camZf: camZf)
                         flushShadowsAndBeams(enc: hdrEnc, uniforms: &uniforms, hdr: true)
                         flushParticlesHD(enc: hdrEnc, uniforms: &uniforms)
                     }
@@ -1519,6 +1715,50 @@ final class MetalRenderer {
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     }
 
+    private func encodeShadowPass(cmd: MTLCommandBuffer, uniforms: inout Uniforms3D) {
+        let sp = MTLRenderPassDescriptor()
+        sp.depthAttachment.texture = shadowMapTex
+        sp.depthAttachment.loadAction = .clear
+        sp.depthAttachment.storeAction = .store
+        sp.depthAttachment.clearDepth = 1.0
+
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: sp) else { return }
+        enc.setDepthStencilState(depthStateOpaque)
+        enc.setDepthBias(1.8, slopeScale: 2.0, clamp: 0.02)
+
+        // 1. Render high-poly Catmull-Rom terrain into directional shadow map (mountains cast valley shadows!)
+        enc.setRenderPipelineState(pipelineTerrainShadow)
+        enc.setVertexBuffer(hdTerrainBuf, offset: 0, index: 0)
+        enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+        enc.setVertexTexture(terrainHeightTex, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: hdTerrainVertexCount)
+
+        // 2. Render all 3D models (Lander, houses, trees, radar dishes, rockets, enemies) into shadow map
+        enc.setRenderPipelineState(pipelineModelShadow)
+        enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+        for item in hdDrawList {
+            let mesh = hdModels[item.modelIdx]
+            guard let vbuf = mesh.vertexBuffer, !mesh.vertices.isEmpty else { continue }
+            let useRot = mesh.hasRotation && item.rot != nil
+            var modelMat = matrix_identity_float4x4
+            if useRot, let r = item.rot {
+                modelMat = simd_float4x4(
+                    SIMD4<Float>(r.columns.0, 0),
+                    SIMD4<Float>(r.columns.1, 0),
+                    SIMD4<Float>(r.columns.2, 0),
+                    SIMD4<Float>(item.pos, 1)
+                )
+            } else {
+                modelMat.columns.3 = SIMD4<Float>(item.pos, 1)
+            }
+            var inst = HdModelInstance(modelMatrix: modelMat, normalMatrix: matrix_identity_float4x4, tintAndFlags: SIMD4<Float>(1, 1, 1, 1))
+            enc.setVertexBuffer(vbuf, offset: 0, index: 0)
+            enc.setVertexBytes(&inst, length: MemoryLayout<HdModelInstance>.stride, index: 2)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.vertices.count)
+        }
+        enc.endEncoding()
+    }
+
     private func drawTerrainHD(enc: MTLRenderCommandEncoder, uniforms: inout Uniforms3D) {
         enc.setRenderPipelineState(pipelineTerrainHD)
         enc.setDepthStencilState(depthStateOpaque)
@@ -1528,6 +1768,7 @@ final class MetalRenderer {
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
         enc.setFragmentTexture(terrainMetaTex, index: 0)
         enc.setFragmentTexture(launchpadTex, index: 1)
+        enc.setFragmentTexture(shadowMapTex, index: 2)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: hdTerrainVertexCount)
     }
 
@@ -1575,10 +1816,11 @@ final class MetalRenderer {
         enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
         enc.setVertexBytes(&inst, length: MemoryLayout<HdModelInstance>.stride, index: 2)
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
+        enc.setFragmentTexture(shadowMapTex, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.vertices.count)
 
-        // Emit crisp ground-conforming shadow onto terrain
-        if mesh.castsShadow, let t = terrain {
+        // Emit classic flat ground-projected shadow ONLY when real-time 2048x2048 soft shadow map is toggled off
+        if !softShadows && mesh.castsShadow, let t = terrain {
             var shadVerts = [SIMD3<Float>](repeating: .zero, count: mesh.shadowVertices.count)
             for (vi, lv0) in mesh.shadowVertices.enumerated() {
                 var lv = lv0
@@ -1604,13 +1846,12 @@ final class MetalRenderer {
         }
     }
 
-    private func drawWorldEntitiesHD(
-        enc: MTLRenderCommandEncoder,
-        uniforms: inout Uniforms3D,
+    private func collectWorldEntitiesHD(
         game: VirusGameEngine,
         alpha a: Float,
         camXf: Float, camYf: Float, camZf: Float
     ) {
+        hdDrawList.removeAll(keepingCapacity: true)
         let terrain = game.terrain
         let centerTx = Int(floor(camXf / 256.0))
         let centerTz = Int(floor(camZf / 256.0))
@@ -1618,7 +1859,7 @@ final class MetalRenderer {
         let fracZ = camZf - Float(centerTz) * 256.0
         let radarSpin = Mat3Fixed.fromPitchYawFloat(0, (Float(game.frame) + a) * (1024.0 * Float.pi * 2.0 / 65536.0))
 
-        // Scenery objects across extended HD horizon
+        // Scenery objects across extended HD horizon (also cast shadows into 2048x2048 shadow map!)
         for dz in (-12)..<30 {
             let tz = (centerTz + dz) & 255
             let rz = Float(dz * 256) - fracZ + Float(0x0E00)
@@ -1631,25 +1872,25 @@ final class MetalRenderer {
                 if obj == 0 { continue }
 
                 let rx = Float(dx * 256) - fracX
-                if abs(rx) > rz * 1.15 + 600.0 { continue } // frustum cull
+                if abs(rx) > rz * 1.15 + 600.0 { continue }
 
                 let s = terrain.sampleCached(UInt16(tx << 8), UInt16(tz << 8))
                 let basePos = SIMD3<Float>(rx, Float(s.height) - camYf, rz)
                 if obj == 0x0B {
-                    drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.radarBase.rawValue, rot: nil, pos: basePos, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
-                    drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.radarDish.rawValue, rot: radarSpin, pos: basePos + SIMD3<Float>(0, -336, 0), terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                    hdDrawList.append(HdDrawItem(modelIdx: ModelId.radarBase.rawValue, rot: nil, pos: basePos, castsShadow: true))
+                    hdDrawList.append(HdDrawItem(modelIdx: ModelId.radarDish.rawValue, rot: radarSpin, pos: basePos + SIMD3<Float>(0, -336, 0), castsShadow: true))
                 } else if obj == 0x0C {
-                    drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.waterBeast.rawValue, rot: radarSpin, pos: basePos, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                    hdDrawList.append(HdDrawItem(modelIdx: ModelId.waterBeast.rawValue, rot: radarSpin, pos: basePos, castsShadow: true))
                 } else {
                     let mIdx = assets.sceneryTable[Int(tb & 0x3F)]
                     if mIdx != 0xFF {
-                        drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: Int(mIdx), rot: nil, pos: basePos, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                        hdDrawList.append(HdDrawItem(modelIdx: Int(mIdx), rot: nil, pos: basePos, castsShadow: true))
                     }
                 }
             }
         }
 
-        // Player Lander (smooth 60/120 Hz interpolated!)
+        // Player Lander
         if !game.landerDead {
             let lx = lerpWrap16(game.prevLanderX, game.landerX, a)
             let ly = lerpWrap16(game.prevLanderY, game.landerY, a)
@@ -1658,9 +1899,8 @@ final class MetalRenderer {
             let pRad = lerpAngleRad(game.prevLanderPitch, game.landerPitch, a)
             let yRad = lerpAngleRad(game.prevLanderYaw, game.landerYaw, a)
             let rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad)
-            drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.lander.rawValue, rot: rot, pos: relL, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+            hdDrawList.append(HdDrawItem(modelIdx: ModelId.lander.rawValue, rot: rot, pos: relL, castsShadow: true))
 
-            // Volumetric engine nozzle glow when thrusting!
             if game.landerThrusting {
                 let nozzlePos = relL + rot * SIMD3<Float>(0, 34, 0)
                 emitGlowQuad(center: nozzlePos, halfSize: 48.0, color: SIMD4<Float>(1.0, 0.72, 0.25, 0.95), sharpness: 3.2, isSmoke: false, into: &vertsParticlesAdd)
@@ -1675,7 +1915,7 @@ final class MetalRenderer {
             let ez = lerpWrap16(e.prevZ, e.z, a)
             let rel = worldToCam(wx: ex, wy: ey, wz: ez, camX: camXf, camY: camYf, camZ: camZf)
             if rel.z > 180.0 && rel.z < 9200.0 && abs(rel.x) < 9200.0 {
-                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: mid.rawValue, rot: e.modelMat.toFloat3x3(), pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: e.modelMat.toFloat3x3(), pos: rel, castsShadow: true))
             }
         }
 
@@ -1694,15 +1934,15 @@ final class MetalRenderer {
 
             switch p.kind {
             case .virusBomb:
-                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.virusBomb.rawValue, rot: wobbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                hdDrawList.append(HdDrawItem(modelIdx: ModelId.virusBomb.rawValue, rot: wobbleRot, pos: rel, castsShadow: true))
             case .debris3D:
-                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.debris.rawValue, rot: tumbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                hdDrawList.append(HdDrawItem(modelIdx: ModelId.debris.rawValue, rot: tumbleRot, pos: rel, castsShadow: true))
             case .fishR:
                 let mid: ModelId = (game.frame & 1) != 0 ? .fishR0 : .fishR1
-                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, castsShadow: false))
             case .fishL:
                 let mid: ModelId = (game.frame & 1) != 0 ? .fishL0 : .fishL1
-                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
+                hdDrawList.append(HdDrawItem(modelIdx: mid.rawValue, rot: tumbleRot, pos: rel, castsShadow: false))
             case .smoke:
                 let sz: Float = 28.0 + Float(16 - min(16, p.life)) * 2.2
                 emitGlowQuad(center: rel, halfSize: sz, color: SIMD4<Float>(0.18, 0.20, 0.24, 0.42), sharpness: 2.4, isSmoke: true, into: &vertsParticlesAlpha)
@@ -1710,7 +1950,7 @@ final class MetalRenderer {
                 let col = assets.colorRGBA(p.color, paletteIndex: palIdx)
                 let sz: Float = (p.kind == .exhaust) ? 26.0 : 34.0
                 emitGlowQuad(center: rel, halfSize: sz, color: SIMD4<Float>(col.x, col.y, col.z, 0.92), sharpness: 3.4, isSmoke: false, into: &vertsParticlesAdd)
-                if let gy = p.groundY {
+                if !softShadows, let gy = p.groundY {
                     let sPos = SIMD3<Float>(rel.x, Float(gy) - camYf - 6.0, rel.z)
                     emitBillboardQuad(center: sPos, halfSize: 10.0, color: SIMD4<Float>(0, 0, 0, 0.42), into: &vertsShadow)
                 }
@@ -1738,6 +1978,19 @@ final class MetalRenderer {
                 emitBeamSegment(a: pts[k], b: pts[k + 1], halfWidth: 16.0, color: SIMD4<Float>(1.2, 2.6, 3.8, 1.0))
                 emitBeamSegment(a: pts[k], b: pts[k + 1], halfWidth: 6.0, color: SIMD4<Float>(3.8, 4.4, 5.2, 1.0))
             }
+        }
+    }
+
+    private func renderCollectedEntitiesHD(
+        enc: MTLRenderCommandEncoder,
+        uniforms: inout Uniforms3D,
+        game: VirusGameEngine,
+        camXf: Float, camYf: Float, camZf: Float
+    ) {
+        let terrain = game.terrain
+        for item in hdDrawList {
+            drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: item.modelIdx, rot: item.rot, pos: item.pos,
+                        terrain: terrain, camX: camXf, camY: camYf, camZ: camZf)
         }
     }
 
