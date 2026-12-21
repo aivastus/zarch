@@ -395,9 +395,9 @@ fragment float4 fragment_terrain_hd(
         float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);
         float3 skyRefl = mix(u.fogColor.rgb * 1.5, float3(0.32, 0.48, 0.82), 0.55);
         emissive += skyRefl * fresnel * 0.75;
-        // Crisp sunlit specular water glints
+        // Crisp sunlit HDR specular water glints (exceeds 1.0 to catch silky Dual-Kawase bloom!)
         float waterSpec = pow(max(dot(N, H), 0.0), 110.0);
-        emissive += float3(1.0, 0.94, 0.80) * waterSpec * 0.85;
+        emissive += float3(1.0, 0.94, 0.80) * waterSpec * 2.45;
     } else {
         // Rich procedural 2026 Virus landscape preserving iconic emerald/gold/ochre/alpine palette!
         float macro = fbm2(in.worldTile * 0.65);
@@ -446,7 +446,8 @@ fragment float4 fragment_terrain_hd(
         float3 virusGlow = float3(1.0, 0.16, 0.42);
         float infMask = smoothstep(0.08, 0.72, infect);
         albedo = mix(albedo, mix(virusBase, virusGlow, vein * 0.65), infMask);
-        emissive += virusGlow * pow(vein, 3.0) * infMask * pulse * 0.55;
+        // Bioluminescent HDR radiance (> 1.0) so infected crimson veins glow through Dual-Kawase bloom!
+        emissive += virusGlow * pow(vein, 2.4) * infMask * pulse * 2.35;
         roughness = mix(roughness, 0.28, infMask);
     }
 
@@ -473,7 +474,7 @@ fragment float4 fragment_terrain_hd(
     float3 fogCol = u.fogColor.rgb * u.cameraInfo.w;
     float3 finalRgb = mix(lit, fogCol, f * f);
 
-    return float4(clamp(finalRgb, 0.0, 1.0), 1.0);
+    return float4(max(finalRgb, 0.0), 1.0);
 }
 
 // ============================================================================
@@ -546,16 +547,16 @@ fragment float4 fragment_model_hd(
     float3 dynLight = computePointLight(in.camPos, N, V, u.thrusterPos.xyz, u.thrusterCol.rgb, u.thrusterPos.w, u.thrusterCol.w, roughness);
     dynLight += computePointLight(in.camPos, N, V, u.flashPos.xyz, u.flashCol.rgb, u.flashPos.w, u.flashCol.w, roughness);
 
-    // Subtle metallic sky reflection tint
+    // Subtle metallic sky reflection tint + HDR emissive cores
     float3 skyEnv = mix(float3(0.08, 0.12, 0.24), float3(0.32, 0.48, 0.72), hemi) * metallic * 0.35 * ao;
 
-    float3 lit = albedo * (ambient + sunLight + dynLight) + specCol + rimCol + skyEnv + albedo * emissiveAmt;
+    float3 lit = albedo * (ambient + sunLight + dynLight) + specCol * 1.25 + rimCol + skyEnv + albedo * (emissiveAmt * 2.1);
     lit *= u.cameraInfo.w;
 
     float dist = length(in.camPos);
     float f = clamp((dist - u.fogParams.x) / max(u.fogParams.y - u.fogParams.x, 1.0), 0.0, 1.0);
     float3 finalRgb = mix(lit, u.fogColor.rgb * u.cameraInfo.w, f * f);
-    return float4(clamp(finalRgb, 0.0, 1.0), 1.0);
+    return float4(max(finalRgb, 0.0), 1.0);
 }
 
 // ============================================================================
@@ -587,9 +588,12 @@ fragment float4 fragment_particle_hd(OutParticleHD in [[stage_in]]) {
     float r2 = dot(in.uv, in.uv);
     if (r2 > 1.0) discard_fragment();
     float glow = exp(-r2 * in.flags.x) * (1.0 - r2);
-    float core = exp(-r2 * 10.0) * (1.0 - in.flags.y);
-    float3 rgb = mix(in.color.rgb, float3(1.0, 0.98, 0.90), core * 0.72);
-    return float4(rgb, clamp(glow * in.color.a, 0.0, 1.0));
+    float isSmoke = in.flags.y;
+    float core = exp(-r2 * 10.0) * (1.0 - isSmoke);
+    float3 rgb = mix(in.color.rgb, float3(1.0, 0.98, 0.90), core * 0.75);
+    // Radiate true HDR luminance (2.4..5.2) on hot plasma/fire/tracers; keep smoke <= 1.0
+    float hdrGain = mix(mix(2.2, 4.8, core), 1.0, isSmoke);
+    return float4(rgb * hdrGain, clamp(glow * in.color.a, 0.0, 1.0));
 }
 
 // ============================================================================
@@ -750,23 +754,182 @@ fragment float4 fragment_title_hd(Out2D in [[stage_in]],
 
     return float4(outCol, 1.0) * in.color;
 }
+
+// ============================================================================
+// 7. SIGGRAPH 2014 HDR Post-Process: Karis Prefilter + 5-Mip Dual-Kawase Bloom + ACES Filmic
+// ============================================================================
+
+struct PostParams {
+    float4 texelSize;  // xy = 1/srcSize, z = threshold, w = knee
+    float4 tonemap;    // x = bloomStrength, y = exposure, z = vignette, w = time
+};
+
+struct OutPost {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex OutPost vertex_post_fs(uint vid [[vertex_id]]) {
+    float2 pts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    OutPost out;
+    out.pos = float4(pts[vid], 0.0, 1.0);
+    // Metal texture origin is top-left: NDC (-1,+1) -> UV (0,0), NDC (+1,-1) -> UV (1,1)
+    out.uv = float2(pts[vid].x * 0.5 + 0.5, 0.5 - pts[vid].y * 0.5);
+    return out;
+}
+
+inline float lumaHDR(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+inline float3 softThreshold(float3 c, float threshold, float knee) {
+    float br = max(c.r, max(c.g, c.b));
+    float soft = br - threshold + knee;
+    soft = clamp(soft, 0.0, 2.0 * knee);
+    soft = soft * soft / max(4.0 * knee, 1e-5);
+    float contrib = max(soft, br - threshold) / max(br, 1e-5);
+    return c * contrib;
+}
+
+// Karis-weighted 4-box bright-pass prefilter in linear HDR space (eliminates specular firefly shimmer!)
+fragment float4 fragment_bloom_prefilter(OutPost in [[stage_in]],
+                                         texture2d<float> hdrTex [[texture(0)]],
+                                         constant PostParams& p [[buffer(0)]]) {
+    constexpr sampler lin(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 d = p.texelSize.xy;
+    float th = p.texelSize.z;
+    float kn = p.texelSize.w;
+
+    float3 s0 = softThreshold(pow(max(hdrTex.sample(lin, in.uv + float2(-d.x, -d.y)).rgb, 0.0), float3(2.2)), th, kn);
+    float3 s1 = softThreshold(pow(max(hdrTex.sample(lin, in.uv + float2( d.x, -d.y)).rgb, 0.0), float3(2.2)), th, kn);
+    float3 s2 = softThreshold(pow(max(hdrTex.sample(lin, in.uv + float2(-d.x,  d.y)).rgb, 0.0), float3(2.2)), th, kn);
+    float3 s3 = softThreshold(pow(max(hdrTex.sample(lin, in.uv + float2( d.x,  d.y)).rgb, 0.0), float3(2.2)), th, kn);
+
+    float w0 = 1.0 / (1.0 + lumaHDR(s0));
+    float w1 = 1.0 / (1.0 + lumaHDR(s1));
+    float w2 = 1.0 / (1.0 + lumaHDR(s2));
+    float w3 = 1.0 / (1.0 + lumaHDR(s3));
+    float3 col = (s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3) / max(w0 + w1 + w2 + w3, 1e-5);
+    return float4(min(col, float3(24.0)), 1.0);
+}
+
+// Jimenez SIGGRAPH 2014 13-tap energy-preserving downsample filter
+fragment float4 fragment_bloom_down(OutPost in [[stage_in]],
+                                    texture2d<float> srcTex [[texture(0)]],
+                                    constant PostParams& p [[buffer(0)]]) {
+    constexpr sampler lin(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 d = p.texelSize.xy;
+    float2 uv = in.uv;
+
+    float3 a = srcTex.sample(lin, uv + float2(-2*d.x,  2*d.y)).rgb;
+    float3 b = srcTex.sample(lin, uv + float2(     0,  2*d.y)).rgb;
+    float3 c = srcTex.sample(lin, uv + float2( 2*d.x,  2*d.y)).rgb;
+    float3 d0 = srcTex.sample(lin, uv + float2(-2*d.x,      0)).rgb;
+    float3 e = srcTex.sample(lin, uv).rgb;
+    float3 f = srcTex.sample(lin, uv + float2( 2*d.x,      0)).rgb;
+    float3 g = srcTex.sample(lin, uv + float2(-2*d.x, -2*d.y)).rgb;
+    float3 h = srcTex.sample(lin, uv + float2(     0, -2*d.y)).rgb;
+    float3 i = srcTex.sample(lin, uv + float2( 2*d.x, -2*d.y)).rgb;
+    float3 j = srcTex.sample(lin, uv + float2(-d.x,  d.y)).rgb;
+    float3 k = srcTex.sample(lin, uv + float2( d.x,  d.y)).rgb;
+    float3 l = srcTex.sample(lin, uv + float2(-d.x, -d.y)).rgb;
+    float3 m = srcTex.sample(lin, uv + float2( d.x, -d.y)).rgb;
+
+    float3 outC = e * 0.125;
+    outC += (a + c + g + i) * 0.03125;
+    outC += (b + d0 + f + h) * 0.0625;
+    outC += (j + k + l + m) * 0.125;
+    return float4(max(outC, 0.0), 1.0);
+}
+
+// 9-tap tent filter upsample (blended additively into previous mip level)
+fragment float4 fragment_bloom_up(OutPost in [[stage_in]],
+                                  texture2d<float> srcTex [[texture(0)]],
+                                  constant PostParams& p [[buffer(0)]]) {
+    constexpr sampler lin(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 d = p.texelSize.xy * 1.15;
+    float2 uv = in.uv;
+
+    float3 sum = srcTex.sample(lin, uv + float2(-d.x, -d.y)).rgb * 1.0;
+    sum += srcTex.sample(lin, uv + float2( 0.0, -d.y)).rgb * 2.0;
+    sum += srcTex.sample(lin, uv + float2( d.x, -d.y)).rgb * 1.0;
+    sum += srcTex.sample(lin, uv + float2(-d.x,  0.0)).rgb * 2.0;
+    sum += srcTex.sample(lin, uv).rgb * 4.0;
+    sum += srcTex.sample(lin, uv + float2( d.x,  0.0)).rgb * 2.0;
+    sum += srcTex.sample(lin, uv + float2(-d.x,  d.y)).rgb * 1.0;
+    sum += srcTex.sample(lin, uv + float2( 0.0,  d.y)).rgb * 2.0;
+    sum += srcTex.sample(lin, uv + float2( d.x,  d.y)).rgb * 1.0;
+    return float4(sum * (1.0 / 16.0), 1.0);
+}
+
+// Narkowicz ACES Filmic Tone Mapping Curve
+inline float3 acesFilmic(float3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+// Final Linear HDR + Bloom Composite -> ACES Filmic -> sRGB OETF -> Vignette + Dither
+fragment float4 fragment_tonemap(OutPost in [[stage_in]],
+                                 texture2d<float> hdrTex [[texture(0)]],
+                                 texture2d<float> bloomTex [[texture(1)]],
+                                 constant PostParams& p [[buffer(0)]]) {
+    constexpr sampler lin(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    // Convert working radiance to linear light before ACES so reds, greens, and ocean blues stay deep & vivid!
+    float3 hdrLin = pow(max(hdrTex.sample(lin, in.uv).rgb, 0.0), float3(2.2));
+    float3 bloomLin = max(bloomTex.sample(lin, in.uv).rgb, 0.0);
+
+    float3 col = hdrLin * p.tonemap.y + bloomLin * p.tonemap.x;
+    col = acesFilmic(col);
+    // Convert linear tone-mapped result back to display sRGB
+    col = pow(max(col, 0.0), float3(1.0 / 2.2));
+
+    // Subtle cinematic edge vignette (keeps center bright, deepens outer corners slightly)
+    float2 vc = in.uv * 2.0 - 1.0;
+    float vig = 1.0 - dot(vc, vc) * p.tonemap.z;
+    col *= clamp(vig, 0.84, 1.0);
+
+    // 1/255 triangular noise dither eliminates 8-bit twilight sky gradient banding!
+    float d1 = hash21(in.pos.xy + float2(p.tonemap.w * 17.0, 0.0));
+    float d2 = hash21(in.pos.xy + float2(31.7, p.tonemap.w * 23.0));
+    col += (d1 - d2) * (1.0 / 255.0);
+
+    return float4(clamp(col, 0.0, 1.0), 1.0);
+}
 """
+
+struct PostParams {
+    var texelSize: SIMD4<Float>
+    var tonemap: SIMD4<Float>
+}
 
 final class MetalRenderer {
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     let assets: VirusAssets
 
-    // 2026 HD Pipelines
+    // 2026 HD HDR Pipelines (rgba16Float, 4xMSAA)
     let pipelineSkyHD: MTLRenderPipelineState
     let pipelineTerrainHD: MTLRenderPipelineState
     let pipelineModelHD: MTLRenderPipelineState
     let pipelineParticleAddHD: MTLRenderPipelineState
     let pipelineParticleAlphaHD: MTLRenderPipelineState
+    let pipeline3DOpaqueHDR: MTLRenderPipelineState
+    let pipeline3DAlphaHDR: MTLRenderPipelineState
+
+    // SIGGRAPH 2014 HDR Post-Process Pipelines (Karis Prefilter + 5-Mip Dual-Kawase Bloom + ACES Filmic)
+    let pipelineBloomPrefilter: MTLRenderPipelineState
+    let pipelineBloomDown: MTLRenderPipelineState
+    let pipelineBloomUp: MTLRenderPipelineState
+    let pipelineTonemap: MTLRenderPipelineState
+
     let pipelineTitleHD: MTLRenderPipelineState
     let pipeline2DTexLinear: MTLRenderPipelineState
 
-    // Classic & Shared Pipelines
+    // Classic & Shared Pipelines (swapchain pixelFormat)
     let pipeline3DOpaque: MTLRenderPipelineState
     let pipeline3DAlpha: MTLRenderPipelineState
     let pipeline2DSolid: MTLRenderPipelineState
@@ -774,7 +937,16 @@ final class MetalRenderer {
 
     let depthStateOpaque: MTLDepthStencilState
     let depthStateAlpha: MTLDepthStencilState
+    let depthStateParticle: MTLDepthStencilState
     let depthState2D: MTLDepthStencilState
+
+    // Offscreen HDR + 5-Mip Bloom Pyramid (reallocated lazily on viewport resize)
+    var hdrWidth: Int = 0
+    var hdrHeight: Int = 0
+    var hdrMsaaTex: MTLTexture?
+    var hdrResolveTex: MTLTexture?
+    var hdrDepthTex: MTLTexture?
+    var bloomMips: [MTLTexture] = []
 
     // Classic & HD Textures
     let titleTexture: MTLTexture
@@ -815,6 +987,7 @@ final class MetalRenderer {
 
     // User-toggleable hardware 3D modes
     var hdMode: Bool = true            // H: 2026 HD High-Poly Metal + PBR + Retina HUD vs 1988 Classic
+    var hdrBloom: Bool = true          // B: SIGGRAPH HDR Dual-Kawase Bloom + ACES Filmic Tone Mapping
     var extendedHorizon: Bool = true   // V: Extended GPU horizon vs Classic 10x10 carpet
     var zarchLighting: Bool = true     // L: Directional 3D lighting vs Pure Amiga flat
     let sampleCount: Int = 4
@@ -841,31 +1014,54 @@ final class MetalRenderer {
         let fMod = lib.makeFunction(name: "fragment_model_hd")!
         let vPart = lib.makeFunction(name: "vertex_particle_hd")!
         let fPart = lib.makeFunction(name: "fragment_particle_hd")!
+        let vPost = lib.makeFunction(name: "vertex_post_fs")!
+        let fPre = lib.makeFunction(name: "fragment_bloom_prefilter")!
+        let fDown = lib.makeFunction(name: "fragment_bloom_down")!
+        let fUp = lib.makeFunction(name: "fragment_bloom_up")!
+        let fTone = lib.makeFunction(name: "fragment_tonemap")!
 
-        // Helper for creating MSAA pipelines
+        // Helper for creating MSAA / HDR / Post pipelines
         let msaaCount = 4
-        func makePipe(_ vf: MTLFunction, _ ff: MTLFunction, blend: Bool = false, additive: Bool = false) throws -> MTLRenderPipelineState {
+        func makePipe(
+            _ vf: MTLFunction, _ ff: MTLFunction,
+            format: MTLPixelFormat = pixelFormat,
+            samples: Int = msaaCount,
+            withDepth: Bool = true,
+            blend: Bool = false,
+            additive: Bool = false,
+            pureAdd: Bool = false
+        ) throws -> MTLRenderPipelineState {
             let d = MTLRenderPipelineDescriptor()
             d.vertexFunction = vf
             d.fragmentFunction = ff
-            d.colorAttachments[0].pixelFormat = pixelFormat
-            d.depthAttachmentPixelFormat = .depth32Float
-            d.rasterSampleCount = msaaCount
+            d.colorAttachments[0].pixelFormat = format
+            d.depthAttachmentPixelFormat = withDepth ? .depth32Float : .invalid
+            d.rasterSampleCount = samples
             if blend {
                 d.colorAttachments[0].isBlendingEnabled = true
-                d.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-                d.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+                d.colorAttachments[0].sourceRGBBlendFactor = pureAdd ? .one : .sourceAlpha
+                d.colorAttachments[0].destinationRGBBlendFactor = (additive || pureAdd) ? .one : .oneMinusSourceAlpha
                 d.colorAttachments[0].sourceAlphaBlendFactor = .one
-                d.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                d.colorAttachments[0].destinationAlphaBlendFactor = pureAdd ? .one : .oneMinusSourceAlpha
             }
             return try device.makeRenderPipelineState(descriptor: d)
         }
 
-        pipelineSkyHD = try makePipe(vSky, fSky, blend: false)
-        pipelineTerrainHD = try makePipe(vTerr, fTerr, blend: false)
-        pipelineModelHD = try makePipe(vMod, fMod, blend: false)
-        pipelineParticleAddHD = try makePipe(vPart, fPart, blend: true, additive: true)
-        pipelineParticleAlphaHD = try makePipe(vPart, fPart, blend: true, additive: false)
+        // 2026 HD 3D pipelines render into 4xMSAA rgba16Float HDR buffer
+        pipelineSkyHD = try makePipe(vSky, fSky, format: .rgba16Float, blend: false)
+        pipelineTerrainHD = try makePipe(vTerr, fTerr, format: .rgba16Float, blend: false)
+        pipelineModelHD = try makePipe(vMod, fMod, format: .rgba16Float, blend: false)
+        pipelineParticleAddHD = try makePipe(vPart, fPart, format: .rgba16Float, blend: true, additive: true)
+        pipelineParticleAlphaHD = try makePipe(vPart, fPart, format: .rgba16Float, blend: true, additive: false)
+        pipeline3DOpaqueHDR = try makePipe(v3, f3, format: .rgba16Float, blend: false)
+        pipeline3DAlphaHDR = try makePipe(v3, f3, format: .rgba16Float, blend: true)
+
+        // Post-process Dual-Kawase Bloom pyramid (1x rgba16Float) + ACES Filmic Composite (4x swapchain)
+        pipelineBloomPrefilter = try makePipe(vPost, fPre, format: .rgba16Float, samples: 1, withDepth: false)
+        pipelineBloomDown = try makePipe(vPost, fDown, format: .rgba16Float, samples: 1, withDepth: false)
+        pipelineBloomUp = try makePipe(vPost, fUp, format: .rgba16Float, samples: 1, withDepth: false, blend: true, pureAdd: true)
+        pipelineTonemap = try makePipe(vPost, fTone, format: pixelFormat, samples: msaaCount, withDepth: true)
+
         pipelineTitleHD = try makePipe(v2, fTitleHD, blend: true)
         pipeline2DTexLinear = try makePipe(v2, f2tl, blend: true)
 
@@ -883,6 +1079,11 @@ final class MetalRenderer {
         dsAl.depthCompareFunction = .less
         dsAl.isDepthWriteEnabled = true
         depthStateAlpha = device.makeDepthStencilState(descriptor: dsAl)!
+
+        let dsPart = MTLDepthStencilDescriptor()
+        dsPart.depthCompareFunction = .lessEqual
+        dsPart.isDepthWriteEnabled = false
+        depthStateParticle = device.makeDepthStencilState(descriptor: dsPart)!
 
         let ds2d = MTLDepthStencilDescriptor()
         ds2d.depthCompareFunction = .always
@@ -1010,9 +1211,131 @@ final class MetalRenderer {
         }
     }
 
+    private func ensureHDRTargets(width: Int, height: Int) {
+        let w = max(64, width)
+        let h = max(64, height)
+        if hdrWidth == w && hdrHeight == h && hdrMsaaTex != nil && hdrResolveTex != nil && bloomMips.count == 5 {
+            return
+        }
+        hdrWidth = w
+        hdrHeight = h
+
+        let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        msaaDesc.textureType = .type2DMultisample
+        msaaDesc.sampleCount = sampleCount
+        msaaDesc.usage = .renderTarget
+        msaaDesc.storageMode = .private
+        hdrMsaaTex = device.makeTexture(descriptor: msaaDesc)
+
+        let resDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        resDesc.usage = [.renderTarget, .shaderRead]
+        resDesc.storageMode = .private
+        hdrResolveTex = device.makeTexture(descriptor: resDesc)
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: w, height: h, mipmapped: false)
+        depthDesc.textureType = .type2DMultisample
+        depthDesc.sampleCount = sampleCount
+        depthDesc.usage = .renderTarget
+        depthDesc.storageMode = .private
+        hdrDepthTex = device.makeTexture(descriptor: depthDesc)
+
+        // 5-level Dual-Kawase bloom pyramid: w/2, w/4, w/8, w/16, w/32
+        bloomMips.removeAll(keepingCapacity: true)
+        var bw = max(16, w / 2)
+        var bh = max(16, h / 2)
+        for _ in 0..<5 {
+            let bd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: bw, height: bh, mipmapped: false)
+            bd.usage = [.renderTarget, .shaderRead]
+            bd.storageMode = .private
+            if let tex = device.makeTexture(descriptor: bd) {
+                bloomMips.append(tex)
+            }
+            bw = max(8, bw / 2)
+            bh = max(8, bh / 2)
+        }
+    }
+
+    private func encodeBloomPasses(cmd: MTLCommandBuffer) {
+        guard hdrBloom, let hdrTex = hdrResolveTex, bloomMips.count == 5 else { return }
+
+        // Pass 2: Karis-weighted bright-pass prefilter -> bloomMips[0]
+        do {
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = bloomMips[0]
+            rp.colorAttachments[0].loadAction = .dontCare
+            rp.colorAttachments[0].storeAction = .store
+            if let enc = cmd.makeRenderCommandEncoder(descriptor: rp) {
+                var params = PostParams(
+                    texelSize: SIMD4<Float>(1.0 / Float(hdrTex.width), 1.0 / Float(hdrTex.height), 1.25, 0.45),
+                    tonemap: .zero
+                )
+                enc.setRenderPipelineState(pipelineBloomPrefilter)
+                enc.setFragmentTexture(hdrTex, index: 0)
+                enc.setFragmentBytes(&params, length: MemoryLayout<PostParams>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                enc.endEncoding()
+            }
+        }
+
+        // Pass 3: 13-tap Jimenez Downsample Chain (0 -> 1 -> 2 -> 3 -> 4)
+        for lvl in 0..<4 {
+            let src = bloomMips[lvl]
+            let dst = bloomMips[lvl + 1]
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = dst
+            rp.colorAttachments[0].loadAction = .dontCare
+            rp.colorAttachments[0].storeAction = .store
+            if let enc = cmd.makeRenderCommandEncoder(descriptor: rp) {
+                var params = PostParams(
+                    texelSize: SIMD4<Float>(1.0 / Float(src.width), 1.0 / Float(src.height), 0, 0),
+                    tonemap: .zero
+                )
+                enc.setRenderPipelineState(pipelineBloomDown)
+                enc.setFragmentTexture(src, index: 0)
+                enc.setFragmentBytes(&params, length: MemoryLayout<PostParams>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                enc.endEncoding()
+            }
+        }
+
+        // Pass 4: 9-tap Tent Additive Upsample Chain (4 -> 3 -> 2 -> 1 -> 0)
+        for lvl in stride(from: 4, through: 1, by: -1) {
+            let src = bloomMips[lvl]
+            let dst = bloomMips[lvl - 1]
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = dst
+            rp.colorAttachments[0].loadAction = .load
+            rp.colorAttachments[0].storeAction = .store
+            if let enc = cmd.makeRenderCommandEncoder(descriptor: rp) {
+                var params = PostParams(
+                    texelSize: SIMD4<Float>(1.0 / Float(src.width), 1.0 / Float(src.height), 0, 0),
+                    tonemap: .zero
+                )
+                enc.setRenderPipelineState(pipelineBloomUp)
+                enc.setFragmentTexture(src, index: 0)
+                enc.setFragmentBytes(&params, length: MemoryLayout<PostParams>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                enc.endEncoding()
+            }
+        }
+    }
+
+    private func drawTonemapComposite(enc: MTLRenderCommandEncoder, timeSec: Float) {
+        guard let hdrTex = hdrResolveTex, bloomMips.count == 5 else { return }
+        var finalParams = PostParams(
+            texelSize: SIMD4<Float>(1.0 / Float(hdrTex.width), 1.0 / Float(hdrTex.height), 0, 0),
+            tonemap: SIMD4<Float>(hdrBloom ? 0.14 : 0.0, 1.28, 0.07, timeSec)
+        )
+        enc.setRenderPipelineState(pipelineTonemap)
+        enc.setDepthStencilState(depthState2D)
+        enc.setFragmentTexture(hdrTex, index: 0)
+        enc.setFragmentTexture(bloomMips[0], index: 1)
+        enc.setFragmentBytes(&finalParams, length: MemoryLayout<PostParams>.stride, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    }
+
     func draw(game: VirusGameEngine, alpha: Float, passDescriptor: MTLRenderPassDescriptor, viewportSize: CGSize, drawable: CAMetalDrawable?) {
-        guard let cmd = commandQueue.makeCommandBuffer(),
-              let enc = cmd.makeRenderCommandEncoder(descriptor: passDescriptor) else { return }
+        guard let cmd = commandQueue.makeCommandBuffer() else { return }
 
         vertsOpaque.removeAll(keepingCapacity: true)
         vertsShadow.removeAll(keepingCapacity: true)
@@ -1081,6 +1404,48 @@ final class MetalRenderer {
             cameraInfo: SIMD4<Float>(camYf, Float(game.terrain.padLimit >> 8), aspect, isWorldDim ? 0.62 : 1.0)
         )
 
+        let usesHDR3D = hdMode && (game.mode == .menuLander || game.mode == .playing || game.mode == .dying || game.mode == .waveClear || game.mode == .gameOver)
+
+        // Stage 1: Offscreen 4xMSAA rgba16Float HDR 3D Scene Pass + 5-Mip Dual-Kawase Bloom Pyramid
+        if usesHDR3D {
+            ensureHDRTargets(width: Int(viewportSize.width), height: Int(viewportSize.height))
+            if let msaa = hdrMsaaTex, let res = hdrResolveTex, let dep = hdrDepthTex {
+                let hdrPass = MTLRenderPassDescriptor()
+                hdrPass.colorAttachments[0].texture = msaa
+                hdrPass.colorAttachments[0].resolveTexture = res
+                hdrPass.colorAttachments[0].loadAction = .clear
+                hdrPass.colorAttachments[0].storeAction = .multisampleResolve
+                hdrPass.colorAttachments[0].clearColor = MTLClearColor(red: 0.012, green: 0.016, blue: 0.042, alpha: 1.0)
+                hdrPass.depthAttachment.texture = dep
+                hdrPass.depthAttachment.loadAction = .clear
+                hdrPass.depthAttachment.storeAction = .dontCare
+                hdrPass.depthAttachment.clearDepth = 1.0
+
+                if let hdrEnc = cmd.makeRenderCommandEncoder(descriptor: hdrPass) {
+                    if game.mode == .menuLander {
+                        drawSkyDomeHD(enc: hdrEnc, uniforms: &uniforms)
+                        let pRad = lerpAngleRad(game.prevMenuPitch, game.menuPitch, a)
+                        let yRad = lerpAngleRad(game.prevMenuYaw, game.menuYaw, a)
+                        let mz = lerpWrap16(game.prevMenuZ, game.menuZ, a)
+                        let rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad)
+                        drawHdModel(enc: hdrEnc, uniforms: &uniforms, modelIdx: ModelId.lander.rawValue, rot: rot, pos: SIMD3<Float>(0, 0, mz))
+                    } else {
+                        syncTerrainTexturesIfNeeded(terrain: game.terrain)
+                        drawSkyDomeHD(enc: hdrEnc, uniforms: &uniforms)
+                        drawTerrainHD(enc: hdrEnc, uniforms: &uniforms)
+                        drawWorldEntitiesHD(enc: hdrEnc, uniforms: &uniforms, game: game, alpha: a, camXf: camXf, camYf: camYf, camZf: camZf)
+                        flushShadowsAndBeams(enc: hdrEnc, uniforms: &uniforms, hdr: true)
+                        flushParticlesHD(enc: hdrEnc, uniforms: &uniforms)
+                    }
+                    hdrEnc.endEncoding()
+                }
+                encodeBloomPasses(cmd: cmd)
+            }
+        }
+
+        // Stage 2: Final Swapchain Pass (ACES Filmic Tonemap Composite + Crisp Unbloomed 2D HUD)
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: passDescriptor) else { return }
+
         switch game.mode {
         case .titleSplash:
             let fade: Float = game.paletteIndex > 0 ? max(0.05, 1.0 - Float(game.paletteIndex) / 10.0) : 1.0
@@ -1094,12 +1459,7 @@ final class MetalRenderer {
 
         case .menuLander:
             if hdMode {
-                drawSkyDomeHD(enc: enc, uniforms: &uniforms)
-                let pRad = lerpAngleRad(game.prevMenuPitch, game.menuPitch, a)
-                let yRad = lerpAngleRad(game.prevMenuYaw, game.menuYaw, a)
-                let mz = lerpWrap16(game.prevMenuZ, game.menuZ, a)
-                let rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad)
-                drawHdModel(enc: enc, uniforms: &uniforms, modelIdx: ModelId.lander.rawValue, rot: rot, pos: SIMD3<Float>(0, 0, mz))
+                drawTonemapComposite(enc: enc, timeSec: timeSec)
             } else {
                 buildStarfield(camX: Float(game.frame) * 16.0, camZ: 0)
                 let pRad = lerpAngleRad(game.prevMenuPitch, game.menuPitch, a)
@@ -1119,12 +1479,7 @@ final class MetalRenderer {
 
         case .playing, .dying, .waveClear, .gameOver:
             if hdMode {
-                syncTerrainTexturesIfNeeded(terrain: game.terrain)
-                drawSkyDomeHD(enc: enc, uniforms: &uniforms)
-                drawTerrainHD(enc: enc, uniforms: &uniforms)
-                drawWorldEntitiesHD(enc: enc, uniforms: &uniforms, game: game, alpha: a, camXf: camXf, camYf: camYf, camZf: camZf)
-                flushShadowsAndBeams(enc: enc, uniforms: &uniforms)
-                flushParticlesHD(enc: enc, uniforms: &uniforms)
+                drawTonemapComposite(enc: enc, timeSec: timeSec)
             } else {
                 buildWorld3DClassic(game: game, alpha: a)
                 flush3DScene(enc: enc, uniforms: &uniforms)
@@ -1380,8 +1735,8 @@ final class MetalRenderer {
                 pts[k] = simd_mix(p0, p4, SIMD3<Float>(repeating: t)) + j
             }
             for k in 0..<4 {
-                emitBeamSegment(a: pts[k], b: pts[k + 1], halfWidth: 16.0, color: SIMD4<Float>(0.45, 0.85, 1.0, 1.0))
-                emitBeamSegment(a: pts[k], b: pts[k + 1], halfWidth: 6.0, color: SIMD4<Float>(1.0, 1.0, 1.0, 1.0))
+                emitBeamSegment(a: pts[k], b: pts[k + 1], halfWidth: 16.0, color: SIMD4<Float>(1.2, 2.6, 3.8, 1.0))
+                emitBeamSegment(a: pts[k], b: pts[k + 1], halfWidth: 6.0, color: SIMD4<Float>(3.8, 4.4, 5.2, 1.0))
             }
         }
     }
@@ -1400,9 +1755,9 @@ final class MetalRenderer {
         buf.append(ParticleVertexHD(pos: p3, uv: SIMD2<Float>(-1, 1), color: color, flags: fl))
     }
 
-    private func flushShadowsAndBeams(enc: MTLRenderCommandEncoder, uniforms: inout Uniforms3D) {
+    private func flushShadowsAndBeams(enc: MTLRenderCommandEncoder, uniforms: inout Uniforms3D, hdr: Bool = false) {
         if !vertsOpaque.isEmpty {
-            enc.setRenderPipelineState(pipeline3DOpaque)
+            enc.setRenderPipelineState(hdr ? pipeline3DOpaqueHDR : pipeline3DOpaque)
             enc.setDepthStencilState(depthStateOpaque)
             enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
             enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
@@ -1414,7 +1769,7 @@ final class MetalRenderer {
             }
         }
         if !vertsShadow.isEmpty {
-            enc.setRenderPipelineState(pipeline3DAlpha)
+            enc.setRenderPipelineState(hdr ? pipeline3DAlphaHDR : pipeline3DAlpha)
             enc.setDepthStencilState(depthStateAlpha)
             enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
             enc.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
@@ -1428,15 +1783,9 @@ final class MetalRenderer {
     }
 
     private func flushParticlesHD(enc: MTLRenderCommandEncoder, uniforms: inout Uniforms3D) {
-        // Depth test against opaque 3D world without writing depth so overlapping glows blend seamlessly
-        let dsPart = MTLDepthStencilDescriptor()
-        dsPart.depthCompareFunction = .lessEqual
-        dsPart.isDepthWriteEnabled = false
-        guard let partDepth = device.makeDepthStencilState(descriptor: dsPart) else { return }
-
         if !vertsParticlesAlpha.isEmpty {
             enc.setRenderPipelineState(pipelineParticleAlphaHD)
-            enc.setDepthStencilState(partDepth)
+            enc.setDepthStencilState(depthStateParticle)
             enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
             vertsParticlesAlpha.withUnsafeBytes { raw in
                 if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
@@ -1447,7 +1796,7 @@ final class MetalRenderer {
         }
         if !vertsParticlesAdd.isEmpty {
             enc.setRenderPipelineState(pipelineParticleAddHD)
-            enc.setDepthStencilState(partDepth)
+            enc.setDepthStencilState(depthStateParticle)
             enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms3D>.stride, index: 1)
             vertsParticlesAdd.withUnsafeBytes { raw in
                 if let buf = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared) {
@@ -1808,17 +2157,21 @@ final class MetalRenderer {
             addRetinaText(260, 1.0, size: 6.2, color: labelCol, text: "HI-SCORE")
             addRetinaText(260, 7.2, size: 8.6, color: valCol, text: "\(game.highScore)")
 
-            // Crisp vector green delta-lander life icons
-            for i in 0..<min(game.lives, 8) {
-                let lx = Float(168 - i * 9)
-                addTri2D(lx, 8.0, lx + 6.5, 4.0, lx + 6.5, 12.0, color: SIMD4<Float>(0.18, 0.92, 0.36, 1.0))
-                addTri2D(lx + 1.5, 8.0, lx + 6.5, 5.2, lx + 6.5, 8.0, color: SIMD4<Float>(0.55, 1.0, 0.68, 1.0))
-            }
-            // Crisp vector red homing missile icons
-            for i in 0..<min(Int(game.missiles), 8) {
-                let mx = 198.0 - Float(i) * 7.5
-                addTri2D(mx, 9.5, mx + 5.5, 6.2, mx + 5.5, 12.8, color: SIMD4<Float>(1.0, 0.24, 0.28, 1.0))
-                addRect(mx + 4.5, 8.5, 2.0, 2.0, color: SIMD4<Float>(1.0, 0.85, 0.25, 1.0))
+            // Crisp vector green delta-lander life icons & red missiles (or golden CHEAT badge)
+            if game.cheatInfiniteLives {
+                addRetinaText(130, 1.0, size: 6.0, color: SIMD4<Float>(1.0, 0.86, 0.24, 1.0), text: "CHEAT MODE")
+                addRetinaText(128, 7.4, size: 7.4, color: SIMD4<Float>(0.32, 1.0, 0.56, 1.0), text: "INF LIVES/MSL")
+            } else {
+                for i in 0..<min(game.lives, 8) {
+                    let lx = Float(168 - i * 9)
+                    addTri2D(lx, 8.0, lx + 6.5, 4.0, lx + 6.5, 12.0, color: SIMD4<Float>(0.18, 0.92, 0.36, 1.0))
+                    addTri2D(lx + 1.5, 8.0, lx + 6.5, 5.2, lx + 6.5, 8.0, color: SIMD4<Float>(0.55, 1.0, 0.68, 1.0))
+                }
+                for i in 0..<min(Int(game.missiles), 8) {
+                    let mx = 198.0 - Float(i) * 7.5
+                    addTri2D(mx, 9.5, mx + 5.5, 6.2, mx + 5.5, 12.8, color: SIMD4<Float>(1.0, 0.24, 0.28, 1.0))
+                    addRect(mx + 4.5, 8.5, 2.0, 2.0, color: SIMD4<Float>(1.0, 0.85, 0.25, 1.0))
+                }
             }
         } else {
             addRect(startX, 0, 320 - startX, 15, color: assets.colorRGBA(14))
@@ -1830,13 +2183,17 @@ final class MetalRenderer {
             addHudText(218, 6, color: assets.colorRGBA(15), text: "\(game.wave + 1)")
             addHudText(262, 6, color: assets.colorRGBA(15), text: "\(game.highScore)")
 
-            for i in 0..<min(game.lives, 8) {
-                if (game.frame & 4) == 0 || i != game.lives - 1 || game.mode != .playing {
-                    _ = addClassicGlyph(Float(172 - i * 8), 3, color: assets.colorRGBA(2), ch: 0x7E)
+            if game.cheatInfiniteLives {
+                addHudText(142, 4, color: assets.colorRGBA(7), text: "INF L/M")
+            } else {
+                for i in 0..<min(game.lives, 8) {
+                    if (game.frame & 4) == 0 || i != game.lives - 1 || game.mode != .playing {
+                        _ = addClassicGlyph(Float(172 - i * 8), 3, color: assets.colorRGBA(2), ch: 0x7E)
+                    }
                 }
-            }
-            for i in 0..<min(Int(game.missiles), 8) {
-                _ = addClassicGlyph(Float(200 - i * 8), 3, color: assets.colorRGBA(3), ch: 0x7F)
+                for i in 0..<min(Int(game.missiles), 8) {
+                    _ = addClassicGlyph(Float(200 - i * 8), 3, color: assets.colorRGBA(3), ch: 0x7F)
+                }
             }
         }
     }
@@ -2045,7 +2402,7 @@ final class MetalRenderer {
             if game.tallyRemaining <= 0 {
                 addHudText(76, 158, color: SIMD4<Float>(1, 1, 1, 1), text: "<Press SPACE or CLICK>")
             }
-        } else if game.mode == .gameOver || (game.mode == .dying && game.lives <= 1 && game.modeTimer >= 16) {
+        } else if game.mode == .gameOver || (!game.cheatInfiniteLives && game.mode == .dying && game.lives <= 1 && game.modeTimer >= 16) {
             addRect(108, 88, 104, 24, color: SIMD4<Float>(0.02, 0.04, 0.10, 0.82))
             addHudText(128, 96, color: SIMD4<Float>(1, 0.30, 0.25, 1), text: "GAME OVER")
             if game.mode == .gameOver {

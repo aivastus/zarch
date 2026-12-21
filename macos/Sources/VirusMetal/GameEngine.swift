@@ -26,6 +26,9 @@ struct InputState {
     var keySpace = false
     var keyDemo = false
     var keyKeyboardMode = false
+    var gamepadActive = false
+    var gamepadStickX: Float = 0 // -1..+1 (+right)
+    var gamepadStickY: Float = 0 // -1..+1 (+up)
 }
 
 enum ParticleKind {
@@ -119,6 +122,7 @@ final class VirusGameEngine {
     var mouseY: Int16 = 128
     var keyboardMode = false
     var demoMode = false
+    var cheatInfiniteLives = false
     var paused = false
     var missileHeld = false
     var fuelWarnCritical = false
@@ -465,8 +469,8 @@ final class VirusGameEngine {
         updateEnemies()
 
         if modeTimer >= 50 || (modeTimer >= 12 && inp.keySpace) {
-            if lives > 0 { lives -= 1 }
-            if lives == 0 {
+            if !cheatInfiniteLives && lives > 0 { lives -= 1 }
+            if !cheatInfiniteLives && lives == 0 {
                 audio.stopAll()
                 freezeInterpolationSnapshot()
                 mode = .gameOver
@@ -587,6 +591,24 @@ final class VirusGameEngine {
             targetPitch = kbdPitch; targetYaw = kbdYaw
             thrust = inp.keyThrust || inp.lmb
             fire = inp.keyFire || inp.rmb
+        } else if inp.gamepadActive {
+            // Direct analog polar stick steering:
+            // - Max tilt capped at ~50 deg (0x238E) so full deflection cruises fast while still providing
+            //   strong upward lift and never flipping upside down into the ground!
+            // - Releasing stick keeps current yaw locked and smoothly levels pitch to 0 deg for easy hover/landing.
+            let mag = min(1.0, hypot(inp.gamepadStickX, inp.gamepadStickY))
+            if mag > 0.01 {
+                let maxPitch: Float = Float(0x238E) // ~50 degrees
+                targetPitch = UInt16(max(0.0, min(maxPitch, mag * maxPitch)))
+                let yawRad = atan2(-inp.gamepadStickY, inp.gamepadStickX)
+                let yawNorm = yawRad < 0 ? (yawRad + Float.pi * 2.0) : yawRad
+                targetYaw = UInt16(truncatingIfNeeded: Int32(yawNorm * (65536.0 / (Float.pi * 2.0))))
+            } else {
+                targetPitch = 0
+                targetYaw = landerYaw
+            }
+            thrust = inp.lmb || inp.keyThrust
+            fire = inp.rmb || inp.keyFire
         } else {
             let py = mouseToPitchYaw(mouseX, mouseY, assets: assets)
             targetPitch = py.pitch; targetYaw = py.yaw
@@ -608,8 +630,13 @@ final class VirusGameEngine {
         }
 
         landerAirborne = true
-        landerPitch = trackAngle(landerPitch, targetPitch)
-        landerYaw = trackAngle(landerYaw, targetYaw)
+        if inp.gamepadActive && !demoMode {
+            landerPitch = trackAngle(landerPitch, targetPitch, maxStep: 0x0C00, shift: 2)
+            landerYaw = trackAngle(landerYaw, targetYaw, maxStep: 0x1600, shift: 2)
+        } else {
+            landerPitch = trackAngle(landerPitch, targetPitch)
+            landerYaw = trackAngle(landerYaw, targetYaw)
+        }
         landerMat = Mat3Fixed.fromPitchYaw(landerPitch, landerYaw, assets: assets)
 
         landerVx &-= landerVx >> 6
@@ -672,8 +699,8 @@ final class VirusGameEngine {
         }
 
         if inp.keyMissile && !demoMode {
-            if !missileHeld && missiles > 0 {
-                missiles -= 1
+            if !missileHeld && (cheatInfiniteLives || missiles > 0) {
+                if !cheatInfiniteLives { missiles -= 1 }
                 launchHomingMissile()
                 missileHeld = true
             }
@@ -760,11 +787,11 @@ final class VirusGameEngine {
         }
     }
 
-    private func trackAngle(_ cur: UInt16, _ target: UInt16) -> UInt16 {
+    private func trackAngle(_ cur: UInt16, _ target: UInt16, maxStep: Int16 = 0x2800, shift: Int = 1) -> UInt16 {
         var diff = Int16(bitPattern: cur &- target)
-        if diff > 0x2800 { diff = 0x2800 }
-        if diff < -0x2800 { diff = -0x2800 }
-        return cur &- UInt16(bitPattern: diff >> 1)
+        if diff > maxStep { diff = maxStep }
+        if diff < -maxStep { diff = -maxStep }
+        return cur &- UInt16(bitPattern: diff >> shift)
     }
 
     private func findNearestEnemy() -> Int? {

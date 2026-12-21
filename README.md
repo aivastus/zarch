@@ -70,6 +70,13 @@ zig build -Doptimize=ReleaseFast
 
 ### Controls
 
+- **PS5 DualSense / Gamepad *(Native Metal App)*:**
+  - **Left or Right Stick:** 360° analog polar tilt steering (release stick to smoothly level-hover for easy `"H"` pad landings!)
+  - **`R2` / `L2` / `✕` (Cross):** Thruster (with haptic rumble)
+  - **`R1` / `□` (Square) / `○` (Circle):** Autocannon
+  - **`L1` / `△` (Triangle):** Launch homing missile
+  - **`Options`:** Pause / Resume · **Touchpad / D-pad Up:** Toggle **2026 HD ↔ Classic 1988** · **D-pad Down:** Demo Mode · **D-pad Left:** Mute Audio · **D-pad Right:** Cheat Mode (Infinite Lives & Missiles)
+  - DualSense lightbar reflects lander status (emerald flight, amber-red low fuel, orange explosion flash)
 - **Mouse:** Polar pitch/yaw steering (`Tab` releases/re-captures relative mouse mode)
 - **Left Mouse Button / `Shift` / `/`:** Thruster (hold to climb/fly; land gently on the `"H"` launchpad to refuel)
 - **Right Mouse Button / `Ctrl` / `X`:** Rapid-fire autocannon (`-1` point per round)
@@ -78,6 +85,7 @@ zig build -Doptimize=ReleaseFast
 - **`D`:** Toggle Demo Mode autopilot
 - **`V`:** Toggle Extended 3D Horizon *(Metal app)*
 - **`L`:** Toggle Zarch Directional Lighting *(Metal app)*
+- **`C`:** Toggle Cheat Mode — Infinite Lives & Missiles *(Metal app)*
 - **`P`:** Pause / Resume
 - **`S`:** Mute / Unmute 4-channel Paula audio
 - **`F`:** Toggle Fullscreen

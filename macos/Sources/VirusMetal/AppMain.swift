@@ -8,6 +8,7 @@ import QuartzCore
 final class VirusMetalView: MTKView, MTKViewDelegate {
     let game: VirusGameEngine
     let renderer: MetalRenderer
+    let gamepad = GamepadManager()
 
     private var lastTime: CFTimeInterval = CACurrentMediaTime()
     private var simAccum: Double = 0
@@ -46,6 +47,34 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
             userInfo: nil
         )
         addTrackingArea(tracking)
+
+        gamepad.onConnectionChanged = { [weak self] _ in
+            DispatchQueue.main.async { self?.updateWindowTitle() }
+        }
+        gamepad.onTogglePause = { [weak self] in
+            guard let self = self, self.game.mode == .playing else { return }
+            self.game.paused.toggle()
+            if self.game.paused { self.game.audio.stopAll() }
+        }
+        gamepad.onToggleHD = { [weak self] in
+            guard let self = self else { return }
+            self.renderer.hdMode.toggle()
+            self.updateWindowTitle()
+        }
+        gamepad.onToggleDemo = { [weak self] in
+            guard let self = self else { return }
+            if self.game.mode == .playing { self.game.demoMode.toggle() }
+            else { self.game.startNewGame(demo: true) }
+        }
+        gamepad.onToggleMute = { [weak self] in
+            self?.game.audio.muted.toggle()
+        }
+        gamepad.onToggleCheat = { [weak self] in
+            guard let self = self else { return }
+            self.game.cheatInfiniteLives.toggle()
+            self.updateWindowTitle()
+        }
+        gamepad.start()
     }
 
     required init(coder: NSCoder) {
@@ -73,6 +102,9 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
 
     // MARK: - Mouse Input
     override func mouseMoved(with event: NSEvent) {
+        if abs(event.deltaX) > 2 || abs(event.deltaY) > 2 {
+            gamepad.markMouseUsed()
+        }
         mouseAccX += Float(event.deltaX) * 0.45
         mouseAccY += Float(event.deltaY) * 0.45
     }
@@ -80,9 +112,9 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
     override func rightMouseDragged(with event: NSEvent) { mouseMoved(with: event) }
     override func otherMouseDragged(with event: NSEvent) { mouseMoved(with: event) }
 
-    override func mouseDown(with event: NSEvent) { lmb = true }
+    override func mouseDown(with event: NSEvent) { gamepad.markMouseUsed(); lmb = true }
     override func mouseUp(with event: NSEvent) { lmb = false }
-    override func rightMouseDown(with event: NSEvent) { rmb = true }
+    override func rightMouseDown(with event: NSEvent) { gamepad.markMouseUsed(); rmb = true }
     override func rightMouseUp(with event: NSEvent) { rmb = false }
     override func otherMouseDown(with event: NSEvent) { heldKeys.insert(46) } // M
     override func otherMouseUp(with event: NSEvent) { heldKeys.remove(46) }
@@ -110,6 +142,12 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
                 if game.mode == .playing { game.demoMode.toggle() }
             case 40: // K
                 kbdEdge = true
+            case 8: // C: toggle Cheat Mode (Infinite Lives)
+                game.cheatInfiniteLives.toggle()
+                updateWindowTitle()
+            case 11: // B: toggle HDR Dual-Kawase Bloom
+                renderer.hdrBloom.toggle()
+                updateWindowTitle()
             case 4: // H: toggle 2026 HD High-Poly Metal vs Classic 1988
                 renderer.hdMode.toggle()
                 updateWindowTitle()
@@ -138,12 +176,15 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
     }
 
     func updateWindowTitle() {
+        let gpTag = gamepad.connectedName.map { " · \($0)" } ?? ""
+        let cheatTag = game.cheatInfiniteLives ? " · CHEAT: INF LIVES/MISSILES" : ""
         if renderer.hdMode {
-            window?.title = "Virus (Zarch) — Metal 2026 HD [High-Poly PBR · Retina HUD · 4×MSAA]"
+            let bloomTag = renderer.hdrBloom ? "HDR Bloom · ACES" : "ACES"
+            window?.title = "Virus (Zarch) — Metal 2026 HD [\(bloomTag) · 4×MSAA\(gpTag)\(cheatTag)]"
         } else {
             let h = renderer.extendedHorizon ? "36×36 Horizon" : "Classic 10×10"
             let l = renderer.zarchLighting ? "Zarch 3D Lit" : "Amiga Flat"
-            window?.title = "Virus (Zarch) — Classic 1988 [\(h) · \(l)]"
+            window?.title = "Virus (Zarch) — Classic 1988 [\(h) · \(l)\(gpTag)\(cheatTag)]"
         }
     }
 
@@ -153,21 +194,26 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
         mouseAccX -= Float(dx)
         mouseAccY -= Float(dy)
 
+        let gp = gamepad.poll()
+
         let inp = InputState(
             mouseDx: dx,
             mouseDy: dy,
-            lmb: lmb,
-            rmb: rmb,
+            lmb: lmb || gp.thrust || gp.confirm,
+            rmb: rmb || gp.fire,
             keyPitchUp: heldKeys.contains(0) || heldKeys.contains(126),     // A / Up
             keyPitchDn: heldKeys.contains(6) || heldKeys.contains(125),     // Z / Down
             keyYawL: heldKeys.contains(43) || heldKeys.contains(123),       // , / Left
             keyYawR: heldKeys.contains(47) || heldKeys.contains(124),       // . / Right
-            keyThrust: heldKeys.contains(44) || heldKeys.contains(56),      // / / Shift
-            keyFire: heldKeys.contains(59) || heldKeys.contains(7),         // Ctrl / X
-            keyMissile: heldKeys.contains(46) || heldKeys.contains(36),     // M / Return
-            keySpace: heldKeys.contains(49),                                // Space
+            keyThrust: heldKeys.contains(44) || heldKeys.contains(56) || gp.thrust,      // / / Shift / R2
+            keyFire: heldKeys.contains(59) || heldKeys.contains(7) || gp.fire,           // Ctrl / X / R1
+            keyMissile: heldKeys.contains(46) || heldKeys.contains(36) || gp.missile,    // M / Return / L1
+            keySpace: heldKeys.contains(49) || gp.confirm,                               // Space / Cross
             keyDemo: demoEdge,
-            keyKeyboardMode: kbdEdge
+            keyKeyboardMode: kbdEdge,
+            gamepadActive: gp.active,
+            gamepadStickX: gp.stickX,
+            gamepadStickY: gp.stickY
         )
         demoEdge = false
         kbdEdge = false
@@ -184,6 +230,7 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
         simAccum += dt
 
         let wantGrab = !userUngrabbed &&
+            !gamepad.activeForFlight &&
             (window?.isKeyWindow ?? false) &&
             game.mode == .playing && !game.paused && !game.demoMode && !game.keyboardMode
         setMouseGrab(wantGrab)
@@ -191,6 +238,7 @@ final class VirusMetalView: MTKView, MTKViewDelegate {
         while simAccum >= simDt {
             simAccum -= simDt
             game.stepFrame(consumeInput())
+            gamepad.updateFeedback(game: game)
         }
 
         let alpha = Float(min(max(simAccum / simDt, 0.0), 1.0))
@@ -256,6 +304,7 @@ final class VirusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        metalView?.gamepad.stop()
         metalView?.setMouseGrab(false)
         audio?.stop()
     }
@@ -284,6 +333,7 @@ final class VirusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         gameMenu.addItem(withTitle: "New Game", action: #selector(menuNewGame), keyEquivalent: "n")
         gameMenu.addItem(withTitle: "Demo Mode", action: #selector(menuDemoMode), keyEquivalent: "d")
         gameMenu.addItem(withTitle: "Pause / Resume", action: #selector(menuPause), keyEquivalent: "p")
+        gameMenu.addItem(withTitle: "Cheat Mode: Infinite Lives & Missiles (C)", action: #selector(menuCheat), keyEquivalent: "c")
         gameMenu.addItem(NSMenuItem.separator())
         gameMenu.addItem(withTitle: "Mute Paula Audio", action: #selector(menuMute), keyEquivalent: "s")
         gameMenu.addItem(withTitle: "Release / Capture Mouse", action: #selector(menuMouse), keyEquivalent: "")
@@ -294,6 +344,7 @@ final class VirusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
         viewMenu.addItem(withTitle: "Toggle 2026 HD Remaster (H)", action: #selector(menuHDMode), keyEquivalent: "h")
+        viewMenu.addItem(withTitle: "Toggle HDR Dual-Kawase Bloom (B)", action: #selector(menuBloom), keyEquivalent: "b")
         viewMenu.addItem(NSMenuItem.separator())
         viewMenu.addItem(withTitle: "Toggle Extended 3D Horizon (V)", action: #selector(menuHorizon), keyEquivalent: "v")
         viewMenu.addItem(withTitle: "Toggle Zarch Directional Lighting (L)", action: #selector(menuLighting), keyEquivalent: "l")
@@ -308,9 +359,11 @@ final class VirusAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     @objc private func menuNewGame() { game.startNewGame(demo: false) }
     @objc private func menuDemoMode() { game.startNewGame(demo: true) }
     @objc private func menuPause() { game.paused.toggle(); if game.paused { audio.stopAll() } }
+    @objc private func menuCheat() { game.cheatInfiniteLives.toggle(); metalView.updateWindowTitle() }
     @objc private func menuMute() { audio.muted.toggle() }
     @objc private func menuMouse() { metalView.toggleMouseGrab() }
     @objc private func menuHDMode() { renderer.hdMode.toggle(); metalView.updateWindowTitle() }
+    @objc private func menuBloom() { renderer.hdrBloom.toggle(); metalView.updateWindowTitle() }
     @objc private func menuHorizon() { renderer.extendedHorizon.toggle(); metalView.updateWindowTitle() }
     @objc private func menuLighting() { renderer.zarchLighting.toggle(); metalView.updateWindowTitle() }
     @objc private func menuFullscreen() { window.toggleFullScreen(nil) }

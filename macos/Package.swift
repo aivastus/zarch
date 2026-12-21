@@ -22,6 +22,8 @@ let package = Package(
                 .linkedFramework("MetalKit"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("QuartzCore"),
+                .linkedFramework("GameController"),
+                .linkedFramework("CoreHaptics"),
             ]
         ),
     ]
