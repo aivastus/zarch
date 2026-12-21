@@ -770,27 +770,34 @@ export class VirusGameEngine {
     const dx = toI16(px - tx) >> 1;
     const dy = toI16(py - ty) >> 1;
     const dz = toI16(pz - tz) >> 1;
+    const distMag = Math.max(Math.hypot(dx, dy, dz), 32.0);
     const m = mat.m;
     if (toI16(groundY - py) >= 0x0200) {
       const dot1 = mulQ15(m[1] >> 1, dx) + mulQ15(m[4] >> 1, dy) + mulQ15(m[7] >> 1, dz);
+      // Proportional deadband prevents 12.5Hz bang-bang pitch chatter when already lined up
+      const pRatio = Math.abs(dot1) / Math.max(distMag * 0.09, 12.0);
+      const pDelta = pRatio < 0.22 ? 0 : Math.max(1, Math.min(pStep, Math.round(pStep * pRatio)));
       if (dot1 < 0) {
-        st.pitchUp = true;
-        st.pitchB = Math.min(0x3F, (st.pitchB + pStep) & 0xFF);
+        st.pitchUp = pDelta > 0;
+        st.pitchB = Math.min(0x3F, (st.pitchB + pDelta) & 0xFF);
       } else {
         st.pitchUp = false;
-        st.pitchB = st.pitchB > pStep ? st.pitchB - pStep : 0;
+        st.pitchB = st.pitchB > pDelta ? st.pitchB - pDelta : 0;
       }
     } else {
       st.pitchUp = false;
       st.pitchB = st.pitchB > pStep ? st.pitchB - pStep : 0;
     }
     const dot2 = mulQ15(m[2] >> 1, dx) + mulQ15(m[5] >> 1, dy) + mulQ15(m[8] >> 1, dz);
+    // Proportional yaw deadband eliminates ±10° wingtip oscillation when cruising straight in demo mode!
+    const yRatio = Math.abs(dot2) / Math.max(distMag * 0.14, 16.0);
+    const yDelta = yRatio < 0.18 ? 0 : Math.max(1, Math.min(yStep, Math.round(yStep * yRatio)));
     if (dot2 < 0) {
-      st.yawNeg = true;
-      st.yawB = (st.yawB - yStep) & 0xFF;
+      st.yawNeg = yDelta > 0;
+      st.yawB = (st.yawB - yDelta) & 0xFF;
     } else {
       st.yawNeg = false;
-      st.yawB = (st.yawB + yStep) & 0xFF;
+      st.yawB = (st.yawB + yDelta) & 0xFF;
     }
     if (py < toI16(0xC900)) st.pitchUp = true;
   }

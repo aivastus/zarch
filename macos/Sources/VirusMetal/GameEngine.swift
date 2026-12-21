@@ -878,26 +878,31 @@ final class VirusGameEngine {
         let dx = (px &- tx) >> 1
         let dy = (py &- ty) >> 1
         let dz = (pz &- tz) >> 1
+        let distMag = max(sqrt(Float(Int32(dx) * Int32(dx) + Int32(dy) * Int32(dy) + Int32(dz) * Int32(dz))), 32.0)
         if (groundY &- py) >= 0x0200 {
             let dot1 = Int32(mulQ15(mat.m.1 >> 1, dx)) + Int32(mulQ15(mat.m.4 >> 1, dy)) + Int32(mulQ15(mat.m.7 >> 1, dz))
+            let pRatio = Float(abs(dot1)) / max(distMag * 0.09, 12.0)
+            let pDelta: UInt8 = pRatio < 0.22 ? 0 : UInt8(max(1, min(Int(pStep), Int((Float(pStep) * pRatio).rounded()))))
             if dot1 < 0 {
-                pitchUp = true
-                pitchB = min(0x3F, pitchB &+ pStep)
+                pitchUp = pDelta > 0
+                pitchB = min(0x3F, pitchB &+ pDelta)
             } else {
                 pitchUp = false
-                pitchB = pitchB > pStep ? pitchB - pStep : 0
+                pitchB = pitchB > pDelta ? pitchB - pDelta : 0
             }
         } else {
             pitchUp = false
             pitchB = pitchB > pStep ? pitchB - pStep : 0
         }
         let dot2 = Int32(mulQ15(mat.m.2 >> 1, dx)) + Int32(mulQ15(mat.m.5 >> 1, dy)) + Int32(mulQ15(mat.m.8 >> 1, dz))
+        let yRatio = Float(abs(dot2)) / max(distMag * 0.14, 16.0)
+        let yDelta: UInt8 = yRatio < 0.18 ? 0 : UInt8(max(1, min(Int(yStep), Int((Float(yStep) * yRatio).rounded()))))
         if dot2 < 0 {
-            yawNeg = true
-            yawB &-= yStep
+            yawNeg = yDelta > 0
+            yawB &-= yDelta
         } else {
             yawNeg = false
-            yawB &+= yStep
+            yawB &+= yDelta
         }
         if py < Int16(bitPattern: 0xC900) { pitchUp = true }
     }

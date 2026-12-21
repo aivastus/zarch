@@ -24,18 +24,39 @@ async function boot() {
     // Expose hook for automated browser verification
     window.__VIRUS__ = { game, renderer, audio };
 
-    // Resize canvas crisply to viewport * DPR (capped at 2 for 120fps WebGL2 smoothness)
+    // Resize canvas crisply to full viewport/fullscreen * DPR (capped at 2 for 120fps WebGL2 smoothness)
     function resize() {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(320, Math.floor(window.innerWidth * dpr));
-      const h = Math.max(200, Math.floor(window.innerHeight * dpr));
+      const cw = canvas.clientWidth || window.innerWidth;
+      const ch = canvas.clientHeight || window.innerHeight;
+      const w = Math.max(320, Math.round(cw * dpr));
+      const h = Math.max(200, Math.round(ch * dpr));
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
       }
     }
     window.addEventListener('resize', resize);
+    document.addEventListener('fullscreenchange', resize);
+    document.addEventListener('webkitfullscreenchange', resize);
     resize();
+
+    function toggleFullscreen() {
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      if (!fsEl) {
+        const el = document.documentElement;
+        if (el.requestFullscreen) {
+          el.requestFullscreen({ navigationUI: 'hide' }).catch(() => {
+            el.requestFullscreen().catch(() => {});
+          });
+        } else if (el.webkitRequestFullscreen) {
+          el.webkitRequestFullscreen();
+        }
+      } else {
+        if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      }
+    }
 
     // Input state
     const held = new Set();
@@ -251,8 +272,7 @@ async function boot() {
       } else if (e.code === 'KeyL') {
         renderer.zarchLighting = !renderer.zarchLighting;
       } else if (e.code === 'KeyF') {
-        if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
-        else document.exitFullscreen?.().catch(() => {});
+        toggleFullscreen();
       }
     });
 
@@ -413,6 +433,7 @@ async function boot() {
     let simAccum = 0;
 
     function frameLoop(tsMs) {
+      resize();
       const now = tsMs * 0.001;
       const dt = Math.min(Math.max(now - lastTs, 0), 0.12);
       lastTs = now;
