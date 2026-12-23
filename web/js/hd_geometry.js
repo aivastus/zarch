@@ -23,24 +23,70 @@ function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 export function buildTerrainGrid(gl) {
   const floats = [];
-  const emitQuad = (x0, z0, step) => {
-    const x1 = x0 + step, z1 = z0 + step;
+  const emitTri = (x0, z0, x1, z1, x2, z2, step) => {
     floats.push(
-      x0, z0, step, 0,  x1, z0, step, 0,  x0, z1, step, 0,
-      x1, z0, step, 0,  x1, z1, step, 0,  x0, z1, step, 0,
+      x0, z0, step, 0,
+      x1, z1, step, 0,
+      x2, z2, step, 0,
     );
   };
 
-  for (let dz = -13; dz < 44; dz++) {
-    for (let dx = -36; dx < 36; dx++) {
-      const inUltra = dx >= -9 && dx < 9 && dz >= -9 && dz < 13;
-      const inInner = dx >= -15 && dx < 15 && dz >= -13 && dz < 18;
-      const inMid = dx >= -26 && dx < 26 && dz >= -13 && dz < 32;
-      const div = inUltra ? 6 : (inInner ? 4 : (inMid ? 2 : 1));
+  // Strictly nested power-of-2 LOD rings (8 -> 4 -> 2 -> 1) so every interior seam is exactly 2:1
+  const lodDiv = (dx, dz) => {
+    if (dx < -40 || dx >= 40 || dz < -14 || dz >= 44) return 0;
+    if (dx >= -8 && dx < 8 && dz >= -10 && dz < 11) return 8;
+    if (dx >= -15 && dx < 15 && dz >= -14 && dz < 18) return 4;
+    if (dx >= -26 && dx < 26 && dz >= -14 && dz < 32) return 2;
+    return 1;
+  };
+
+  for (let dz = -14; dz < 44; dz++) {
+    for (let dx = -40; dx < 40; dx++) {
+      const div = lodDiv(dx, dz);
       const step = 1.0 / div;
-      for (let sz = 0; sz < div; sz++) {
-        for (let sx = 0; sx < div; sx++) {
-          emitQuad(dx + sx * step, dz + sz * step, step);
+      if (div === 1) {
+        emitTri(dx, dz, dx + 1, dz, dx, dz + 1, step);
+        emitTri(dx + 1, dz, dx + 1, dz + 1, dx, dz + 1, step);
+        continue;
+      }
+      // 2:1 edge-stitched 2x2 sub-blocks: mathematically watertight with ZERO T-junction cracks!
+      const coarseB = lodDiv(dx, dz - 1) > 0 && lodDiv(dx, dz - 1) < div;
+      const coarseT = lodDiv(dx, dz + 1) > 0 && lodDiv(dx, dz + 1) < div;
+      const coarseL = lodDiv(dx - 1, dz) > 0 && lodDiv(dx - 1, dz) < div;
+      const coarseR = lodDiv(dx + 1, dz) > 0 && lodDiv(dx + 1, dz) < div;
+
+      for (let bz = 0; bz < div; bz += 2) {
+        for (let bx = 0; bx < div; bx += 2) {
+          const x0 = dx + bx * step, x1 = x0 + step, x2 = x0 + 2 * step;
+          const z0 = dz + bz * step, z1 = z0 + step, z2 = z0 + 2 * step;
+          // Bottom edge (z0)
+          if (bz === 0 && coarseB) {
+            emitTri(x0, z0, x2, z0, x1, z1, step);
+          } else {
+            emitTri(x0, z0, x1, z0, x1, z1, step);
+            emitTri(x1, z0, x2, z0, x1, z1, step);
+          }
+          // Right edge (x2)
+          if (bx + 2 === div && coarseR) {
+            emitTri(x2, z0, x2, z2, x1, z1, step);
+          } else {
+            emitTri(x2, z0, x2, z1, x1, z1, step);
+            emitTri(x2, z1, x2, z2, x1, z1, step);
+          }
+          // Top edge (z2)
+          if (bz + 2 === div && coarseT) {
+            emitTri(x2, z2, x0, z2, x1, z1, step);
+          } else {
+            emitTri(x2, z2, x1, z2, x1, z1, step);
+            emitTri(x1, z2, x0, z2, x1, z1, step);
+          }
+          // Left edge (x0)
+          if (bx === 0 && coarseL) {
+            emitTri(x0, z2, x0, z0, x1, z1, step);
+          } else {
+            emitTri(x0, z2, x0, z1, x1, z1, step);
+            emitTri(x0, z1, x0, z0, x1, z1, step);
+          }
         }
       }
     }

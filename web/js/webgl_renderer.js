@@ -331,16 +331,16 @@ void main() {
   float waterDepth = max(0.0, hb.y - 1376.0);
 
   float eps = 0.22;
-  float hL = sampleHeightBicubicPair(uHeightTex, tileX - eps, tileZ, padLimit).x;
-  float hR = sampleHeightBicubicPair(uHeightTex, tileX + eps, tileZ, padLimit).x;
-  float hD = sampleHeightBicubicPair(uHeightTex, tileX, tileZ - eps, padLimit).x;
-  float hU = sampleHeightBicubicPair(uHeightTex, tileX, tileZ + eps, padLimit).x;
-  vec3 N = normalize(vec3(hR - hL, -2.0 * eps * 256.0, hU - hD));
+  float bL = sampleHeightBicubicPair(uHeightTex, tileX - eps, tileZ, padLimit).y;
+  float bR = sampleHeightBicubicPair(uHeightTex, tileX + eps, tileZ, padLimit).y;
+  float bD = sampleHeightBicubicPair(uHeightTex, tileX, tileZ - eps, padLimit).y;
+  float bU = sampleHeightBicubicPair(uHeightTex, tileX, tileZ + eps, padLimit).y;
+  vec3 N = normalize(vec3(bR - bL, -2.0 * eps * 256.0, bU - bD));
 
   float wxWrap = mod(mod(tileX, 256.0) + 256.0, 256.0);
   float wzWrap = mod(mod(tileZ, 256.0) + 256.0, 256.0);
   float padMax = padLimit - 1.0;
-  float padMask = (wxWrap >= -0.02 && wxWrap <= padMax + 0.02 && wzWrap >= -0.02 && wzWrap <= padMax + 0.02) ? 1.0 : 0.0;
+  float padMask = (wxWrap >= 0.0 && wxWrap <= padMax && wzWrap >= 0.0 && wzWrap <= padMax) ? 1.0 : 0.0;
   if (padMask > 0.5) {
     N = vec3(0.0, -1.0, 0.0);
   } else if (wxWrap >= -0.35 && wxWrap <= padMax + 0.35 && wzWrap >= -0.35 && wzWrap <= padMax + 0.35) {
@@ -348,8 +348,8 @@ void main() {
   }
 
   float finalH = h;
-  if (hb.y > 1375.5 && padMask < 0.5) {
-    float depthDamp = smoothstep(0.0, 32.0, waterDepth);
+  if (hb.y > 1376.0 && padMask < 0.5) {
+    float depthDamp = smoothstep(0.0, 48.0, waterDepth);
     finalH = 1376.0 + evaluateOceanWaves(vec2(tileX * 256.0, tileZ * 256.0), t, depthDamp).z;
   }
 
@@ -436,23 +436,26 @@ void main() {
   float wx = vWorldTile.x * 256.0;
   float wz = vWorldTile.y * 256.0;
 
-  bool isPad = (vPadMask > 0.5);
   float padLimit = uCameraInfo.y;
+  float wxWrapF = mod(mod(vWorldTile.x, 256.0) + 256.0, 256.0);
+  float wzWrapF = mod(mod(vWorldTile.y, 256.0) + 256.0, 256.0);
+  float padMaxF = padLimit - 1.0;
+  bool isPad = (wxWrapF >= 0.0 && wxWrapF <= padMaxF && wzWrapF >= 0.0 && wzWrapF <= padMaxF);
+
   vec2 hbFrag = isPad ? vec2(1056.0, 1056.0) : sampleHeightBicubicPair(uHeightTex, vWorldTile.x, vWorldTile.y, padLimit);
-  float coastWarp = isPad ? 0.0 : (fbm2(vWorldTile * 2.6) - 0.5) * 9.0;
-  float exactBathy = hbFrag.y + coastWarp;
+  float exactBathy = hbFrag.y;
   float elev = 1376.0 - min(exactBathy, 1376.0);
   float fragDepth = max(0.0, exactBathy - 1376.0);
+  float waterMask = isPad ? 0.0 : smoothstep(0.0, 5.0, fragDepth);
 
   vec3 albedo = vec3(0.25, 0.55, 0.18);
   float roughness = 0.72;
   float metallic = 0.02;
   vec3 emissive = vec3(0.0);
   vec3 sunOnlyEmissive = vec3(0.0);
-  bool isWater = (!isPad && fragDepth > 0.05);
 
   if (isPad) {
-    vec2 padTile = mod(mod(vWorldTile, 256.0) + 256.0, 256.0);
+    vec2 padTile = vec2(wxWrapF, wzWrapF);
     vec4 padCol = texture(uPadTex, (padTile + 0.001) / 16.0);
     float grain = (fbm2(vWorldTile * 14.0) - 0.5) * 0.08;
     vec2 tileFrac = abs(fract(padTile) - 0.5);
@@ -461,140 +464,162 @@ void main() {
     bool isPaint = (padCol.r > 0.85 && padCol.g > 0.85 && padCol.b > 0.85);
     roughness = isPaint ? 0.38 : 0.62;
     metallic = isPaint ? 0.08 : 0.15;
-  } else if (isWater) {
-    float depth = fragDepth;
-    float shoreBlend = smoothstep(0.0, 12.0, depth);
-    float depthDamp = smoothstep(0.0, 32.0, depth);
-    float distFade = exp(-length(vCamPos) * 0.00014);
-
-    vec4 wv = evaluateOceanWaves(vec2(wx, wz), t, depthDamp);
-    vec2 capUV1 = vec2(wx, wz) * 0.068 + vec2(t * 0.42, -t * 0.31);
-    vec2 capUV2 = vec2(wx * 0.80 - wz * 0.60, wx * 0.60 + wz * 0.80) * 0.115 + vec2(-t * 0.55, t * 0.48);
-    float c1 = noise2D(capUV1);
-    float c1x = noise2D(capUV1 + vec2(0.18, 0.0)) - c1;
-    float c1z = noise2D(capUV1 + vec2(0.0, 0.18)) - c1;
-    float c2 = noise2D(capUV2);
-    float c2x = noise2D(capUV2 + vec2(0.18, 0.0)) - c2;
-    float c2z = noise2D(capUV2 + vec2(0.0, 0.18)) - c2;
-    float capStrength = mix(0.05, 0.14, distFade) * mix(0.40, 1.0, shoreBlend);
-    N = normalize(vec3(wv.x + (c1x + c2x * 0.75) * capStrength, -1.0, wv.y + (c1z + c2z * 0.75) * capStrength));
-
-    vec3 refrDir = refract(-V, N, 1.0 / 1.333);
-    float rayLen = depth / max(0.32, abs(refrDir.y));
-    vec2 refrXZ = vec2(wx, wz) + refrDir.xz * min(rayLen, 160.0) * 0.42;
-
-    float sandMacro = fbm2(refrXZ * 0.0045);
-    float pebbleGrain = noise2D(refrXZ * 0.055);
-    vec3 shallowBed = vec3(0.66, 0.57, 0.25) * (0.84 + 0.26 * sandMacro) * (0.90 + 0.18 * pebbleGrain);
-    vec3 deepBed = vec3(0.18, 0.26, 0.22) * (0.85 + 0.25 * sandMacro);
-    vec3 seafloorCol = mix(shallowBed, deepBed, smoothstep(14.0, 88.0, depth));
-
-    float causticMask = exp(-depth * 0.017) * smoothstep(0.6, 11.0, depth) * (0.45 + 0.55 * distFade);
-    vec2 caustUV1 = refrXZ * 0.028 + N.xz * 1.35;
-    vec2 caustUV2 = vec2(refrXZ.x * 0.82 - refrXZ.y * 0.57, refrXZ.x * 0.57 + refrXZ.y * 0.82) * 0.020 - N.xz * 1.05;
-    float cR = voronoiCaustic(caustUV1 + vec2(0.042, 0.0), t) * 0.68 + voronoiCaustic(caustUV2 + vec2(0.025, 0.0), -t * 0.85) * 0.48;
-    float cG = voronoiCaustic(caustUV1, t) * 0.68 + voronoiCaustic(caustUV2, -t * 0.85) * 0.48;
-    float cB = voronoiCaustic(caustUV1 - vec2(0.042, 0.022), t) * 0.68 + voronoiCaustic(caustUV2 - vec2(0.025, 0.012), -t * 0.85) * 0.48;
-    vec3 caustics = vec3(cR, cG, cB) * vec3(0.72, 0.98, 1.0) * causticMask * 0.92;
-
-    vec3 sigma = vec3(0.032, 0.0102, 0.0044);
-    vec3 transmittance = exp(-rayLen * sigma);
-    vec3 volumeCol = mix(vec3(0.012, 0.065, 0.175), vec3(0.04, 0.44, 0.54), exp(-depth * 0.011));
-    albedo = volumeCol * (1.0 - transmittance * 0.88) + seafloorCol * transmittance;
-    sunOnlyEmissive += caustics * transmittance;
-
-    float sssDir = pow(clamp(dot(V, normalize(-L + N * 0.48)), 0.0, 1.0), 3.0);
-    float sssGrazing = pow(1.0 - max(dot(N, V), 0.0), 2.2);
-    float sssCrest = clamp(wv.w * 0.75 + 0.25 * max(0.0, wv.z * 0.22), 0.0, 1.0);
-    sunOnlyEmissive += vec3(0.04, 0.62, 0.56) * (sssDir * 0.55 + sssGrazing * 0.28) * sssCrest * shoreBlend * 0.65;
-
-    float bL = sampleHeightBicubicPair(uHeightTex, vWorldTile.x - 0.18, vWorldTile.y, padLimit).y;
-    float bR = sampleHeightBicubicPair(uHeightTex, vWorldTile.x + 0.18, vWorldTile.y, padLimit).y;
-    float bD = sampleHeightBicubicPair(uHeightTex, vWorldTile.x, vWorldTile.y - 0.18, padLimit).y;
-    float bU = sampleHeightBicubicPair(uHeightTex, vWorldTile.x, vWorldTile.y + 0.18, padLimit).y;
-    float bankSlope = length(vec2(bR - bL, bU - bD)) / 92.0;
-    float bankReflOcc = 1.0 - smoothstep(0.35, 1.35, bankSlope) * exp(-depth * 0.032) * 0.58;
-
-    float swashPhase = sin(depth * 0.62 - t * 3.0 + c1 * 4.2) * 0.5 + 0.5;
-    float beachSwash = smoothstep(0.56, 0.92, c2 * 0.55 + swashPhase * 0.58) * exp(-depth * 0.13) * smoothstep(0.0, 2.4, depth) * 0.62;
-    float cliffSplash = smoothstep(0.45, 0.88, c1 * 0.6 + wv.w * 0.55) * smoothstep(0.50, 1.25, bankSlope) * exp(-depth * 0.18) * 0.52;
-    float windStreak = fbm2(vec2(wx * 0.008 + t * 0.18, wz * 0.022 - t * 0.12));
-    float crestCap = smoothstep(0.76, 1.05, wv.w * 0.72 + windStreak * 0.48) * depthDamp * 0.16;
-    float foam = clamp(beachSwash + cliffSplash + crestCap, 0.0, 0.76);
-    albedo = mix(albedo, vec3(0.86, 0.94, 1.0), foam);
-
-    roughness = mix(0.04, 0.52, foam);
-    metallic = 0.03;
-
-    float ndv = max(dot(N, V), 0.0);
-    float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
-    vec3 reflDir = reflect(-V, N);
-    reflDir.y = min(reflDir.y, -0.012);
-    vec3 rNorm = normalize(reflDir);
-    vec3 skyRefl = evaluateAtmosphere(rNorm, uSunDir.xyz);
-    vec2 rCloudUV = rNorm.xz / max(0.08, -rNorm.y + 0.12) * 0.42 + vec2(t * 0.014, -t * 0.005);
-    float rCloud = smoothstep(0.44, 0.78, fbm2(rCloudUV * vec2(1.5, 2.8)));
-    vec3 rCloudCol = mix(vec3(0.28, 0.22, 0.46), vec3(0.95, 0.46, 0.42), max(dot(rNorm, L), 0.0));
-    skyRefl = mix(skyRefl, rCloudCol * 0.82, rCloud * 0.34 * smoothstep(-0.02, -0.35, rNorm.y));
-    emissive += skyRefl * fresnel * bankReflOcc * (1.0 - foam * 0.78) * mix(0.55, 1.55, shoreBlend);
-
-    float ndh = max(dot(N, H), 0.0);
-    float broadGlint = pow(ndh, 52.0) * 0.38;
-    float diamondSparkle = pow(ndh, 360.0) * 4.10;
-    sunOnlyEmissive += vec3(1.0, 0.84, 0.66) * (broadGlint + diamondSparkle) * (1.0 - foam) * shoreBlend;
   } else {
-    // Organic checkerboard-free natural terrain + fractured basalt/granite cliffs
-    vec2 tileP = vWorldTile;
-    vec2 warp = vec2(fbm2(tileP * 0.44), fbm2(tileP * 0.44 + vec2(7.3, 13.1))) * 0.88;
-    float macro = fbm2(tileP * 0.52 + warp);
-    float mid = fbm2(tileP * 2.15 + warp * 0.45);
-    float fine = fbm2(tileP * 8.2);
-    float micro = noise2D(tileP * 24.0);
-    float slope = 1.0 - clamp(-N.y, 0.0, 1.0);
+    vec3 landN = N;
+    vec3 landAlbedo = albedo;
+    float landRough = 0.72;
+    float landMet = 0.02;
 
-    vec3 beachDry = vec3(0.76, 0.67, 0.36);
-    vec3 coastalGrass = vec3(0.36, 0.56, 0.22);
-    vec3 meadowDeep = vec3(0.14, 0.46, 0.16);
-    vec3 meadowSun = vec3(0.28, 0.62, 0.18);
-    vec3 highland = vec3(0.56, 0.44, 0.20);
-    vec3 alpineCol = vec3(0.28, 0.38, 0.20);
+    if (waterMask < 0.999) {
+      // Organic checkerboard-free natural terrain + fractured basalt/granite cliffs
+      vec2 tileP = vWorldTile;
+      vec2 warp = vec2(fbm2(tileP * 0.44), fbm2(tileP * 0.44 + vec2(7.3, 13.1))) * 0.88;
+      float macro = fbm2(tileP * 0.52 + warp);
+      float mid = fbm2(tileP * 2.15 + warp * 0.45);
+      float fine = fbm2(tileP * 8.2);
+      float micro = noise2D(tileP * 24.0);
+      float slope = 1.0 - clamp(-landN.y, 0.0, 1.0);
 
-    vec3 grassBiome = mix(meadowDeep, meadowSun, smoothstep(0.25, 0.78, macro * 0.68 + mid * 0.32));
-    grassBiome = mix(grassBiome, coastalGrass, smoothstep(0.58, 0.88, mid) * 0.42);
-    float duneRipple = sin((wx * 0.045 + wz * 0.025) + macro * 5.0) * 0.5 + 0.5;
-    vec3 sandCol = beachDry * (0.92 + 0.14 * duneRipple) * (0.94 + 0.12 * micro);
+      vec3 beachDry = vec3(0.76, 0.67, 0.36);
+      vec3 coastalGrass = vec3(0.36, 0.56, 0.22);
+      vec3 meadowDeep = vec3(0.14, 0.46, 0.16);
+      vec3 meadowSun = vec3(0.28, 0.62, 0.18);
+      vec3 highland = vec3(0.56, 0.44, 0.20);
+      vec3 alpineCol = vec3(0.28, 0.38, 0.20);
 
-    float elevWarped = elev + (macro - 0.5) * 42.0;
-    vec3 land = mix(sandCol, grassBiome, smoothstep(8.0, 58.0, elevWarped));
-    land = mix(land, highland, smoothstep(135.0, 310.0, elevWarped) * (0.40 + 0.60 * macro));
-    land = mix(land, alpineCol, smoothstep(295.0, 480.0, elevWarped));
+      vec3 grassBiome = mix(meadowDeep, meadowSun, smoothstep(0.25, 0.78, macro * 0.68 + mid * 0.32));
+      grassBiome = mix(grassBiome, coastalGrass, smoothstep(0.58, 0.88, mid) * 0.42);
+      float duneRipple = sin((wx * 0.045 + wz * 0.025) + macro * 5.0) * 0.5 + 0.5;
+      vec3 sandCol = beachDry * (0.92 + 0.14 * duneRipple) * (0.94 + 0.12 * micro);
 
-    float rockBlend = smoothstep(0.14, 0.38, slope);
-    float rockWarp = fbm2(vec2(wx, wz) * 0.0055 + vec2(elev * 0.004, -elev * 0.003));
-    float fissure = abs(fbm2(vec2(wx * 0.011 + wz * 0.007, elev * 0.016) + rockWarp * 1.4) - 0.5) * 2.0;
-    float crackShade = smoothstep(0.05, 0.35, fissure);
-    vec3 cliffRock = mix(vec3(0.20, 0.19, 0.21), vec3(0.46, 0.44, 0.40), clamp(rockWarp * 0.75 + fine * 0.35, 0.0, 1.0)) * (0.62 + 0.38 * crackShade);
-    float ledgeMoss = smoothstep(0.42, 0.18, slope) * smoothstep(24.0, 80.0, elev) * smoothstep(0.42, 0.72, mid);
-    cliffRock = mix(cliffRock, meadowDeep * 0.85, ledgeMoss * 0.65);
-    land = mix(land, cliffRock, rockBlend);
+      float elevWarped = elev + (macro - 0.5) * 42.0;
+      vec3 land = mix(sandCol, grassBiome, smoothstep(8.0, 58.0, elevWarped));
+      land = mix(land, highland, smoothstep(135.0, 310.0, elevWarped) * (0.40 + 0.60 * macro));
+      land = mix(land, alpineCol, smoothstep(295.0, 480.0, elevWarped));
 
-    land *= (0.86 + 0.24 * fine + (micro - 0.5) * 0.10);
-    float wetShore = smoothstep(10.0, 0.6, elev);
-    land *= mix(1.0, 0.66, wetShore);
+      float rockBlend = smoothstep(0.14, 0.38, slope);
+      float rockWarp = fbm2(vec2(wx, wz) * 0.0055 + vec2(elev * 0.004, -elev * 0.003));
+      float fissure = abs(fbm2(vec2(wx * 0.011 + wz * 0.007, elev * 0.016) + rockWarp * 1.4) - 0.5) * 2.0;
+      float crackShade = smoothstep(0.05, 0.35, fissure);
+      vec3 cliffRock = mix(vec3(0.20, 0.19, 0.21), vec3(0.46, 0.44, 0.40), clamp(rockWarp * 0.75 + fine * 0.35, 0.0, 1.0)) * (0.62 + 0.38 * crackShade);
+      float ledgeMoss = smoothstep(0.42, 0.18, slope) * smoothstep(24.0, 80.0, elev) * smoothstep(0.42, 0.72, mid);
+      cliffRock = mix(cliffRock, meadowDeep * 0.85, ledgeMoss * 0.65);
+      land = mix(land, cliffRock, rockBlend);
 
-    float epsB = 0.06;
-    float hC = fine * 0.65 + micro * 0.35;
-    float hX = fbm2((tileP + vec2(epsB, 0.0)) * 8.2) * 0.65 + noise2D((tileP + vec2(epsB, 0.0)) * 24.0) * 0.35;
-    float hZ = fbm2((tileP + vec2(0.0, epsB)) * 8.2) * 0.65 + noise2D((tileP + vec2(0.0, epsB)) * 24.0) * 0.35;
-    float bumpAmp = mix(0.22, 0.58, rockBlend) * (1.0 - wetShore * 0.45);
-    N = normalize(N + vec3((hC - hX) * bumpAmp, 0.0, (hC - hZ) * bumpAmp));
+      land *= (0.86 + 0.24 * fine + (micro - 0.5) * 0.10);
+      float wetWarp = (fbm2(tileP * 2.8) - 0.5) * 4.0;
+      float wetShore = smoothstep(11.0, 0.4, elev + wetWarp);
+      land *= mix(1.0, 0.66, wetShore);
 
-    albedo = clamp(land, 0.0, 1.0);
-    roughness = mix(mix(0.84, 0.68, rockBlend), 0.24, wetShore);
+      float epsB = 0.06;
+      float hC = fine * 0.65 + micro * 0.35;
+      float hX = fbm2((tileP + vec2(epsB, 0.0)) * 8.2) * 0.65 + noise2D((tileP + vec2(epsB, 0.0)) * 24.0) * 0.35;
+      float hZ = fbm2((tileP + vec2(0.0, epsB)) * 8.2) * 0.65 + noise2D((tileP + vec2(0.0, epsB)) * 24.0) * 0.35;
+      float bumpAmp = mix(0.22, 0.58, rockBlend) * (1.0 - wetShore * 0.45);
+      landN = normalize(landN + vec3((hC - hX) * bumpAmp, 0.0, (hC - hZ) * bumpAmp));
+
+      landAlbedo = clamp(land, 0.0, 1.0);
+      landRough = mix(mix(0.84, 0.68, rockBlend), 0.24, wetShore);
+    }
+
+    vec3 waterN = vec3(0.0, -1.0, 0.0);
+    vec3 waterAlbedo = landAlbedo;
+    float waterRough = 0.04;
+    float waterMet = 0.03;
+    vec3 waterEmis = vec3(0.0);
+    vec3 waterSunEmis = vec3(0.0);
+
+    if (waterMask > 0.001) {
+      float depth = fragDepth;
+      float shoreBlend = smoothstep(0.0, 14.0, depth);
+      float depthDamp = smoothstep(0.0, 48.0, depth);
+      float distFade = exp(-length(vCamPos) * 0.00014);
+
+      vec4 wv = evaluateOceanWaves(vec2(wx, wz), t, depthDamp);
+      vec2 capUV1 = vec2(wx, wz) * 0.068 + vec2(t * 0.42, -t * 0.31);
+      vec2 capUV2 = vec2(wx * 0.80 - wz * 0.60, wx * 0.60 + wz * 0.80) * 0.115 + vec2(-t * 0.55, t * 0.48);
+      float c1 = noise2D(capUV1);
+      float c1x = noise2D(capUV1 + vec2(0.18, 0.0)) - c1;
+      float c1z = noise2D(capUV1 + vec2(0.0, 0.18)) - c1;
+      float c2 = noise2D(capUV2);
+      float c2x = noise2D(capUV2 + vec2(0.18, 0.0)) - c2;
+      float c2z = noise2D(capUV2 + vec2(0.0, 0.18)) - c2;
+      float capStrength = mix(0.05, 0.14, distFade) * mix(0.35, 1.0, shoreBlend);
+      waterN = normalize(vec3(wv.x + (c1x + c2x * 0.75) * capStrength, -1.0, wv.y + (c1z + c2z * 0.75) * capStrength));
+
+      vec3 refrDir = refract(-V, waterN, 1.0 / 1.333);
+      float rayLen = depth / max(0.32, abs(refrDir.y));
+      vec2 refrXZ = vec2(wx, wz) + refrDir.xz * min(rayLen, 160.0) * 0.42;
+
+      float sandMacro = fbm2(refrXZ * 0.0045);
+      float pebbleGrain = noise2D(refrXZ * 0.055);
+      vec3 shallowBed = vec3(0.66, 0.57, 0.25) * (0.84 + 0.26 * sandMacro) * (0.90 + 0.18 * pebbleGrain);
+      vec3 deepBed = vec3(0.18, 0.26, 0.22) * (0.85 + 0.25 * sandMacro);
+      vec3 seafloorCol = mix(shallowBed, deepBed, smoothstep(14.0, 88.0, depth));
+
+      float causticMask = exp(-depth * 0.017) * smoothstep(1.2, 12.0, depth) * (0.45 + 0.55 * distFade);
+      vec2 caustUV1 = refrXZ * 0.028 + waterN.xz * 1.35;
+      vec2 caustUV2 = vec2(refrXZ.x * 0.82 - refrXZ.y * 0.57, refrXZ.x * 0.57 + refrXZ.y * 0.82) * 0.020 - waterN.xz * 1.05;
+      float cR = voronoiCaustic(caustUV1 + vec2(0.042, 0.0), t) * 0.68 + voronoiCaustic(caustUV2 + vec2(0.025, 0.0), -t * 0.85) * 0.48;
+      float cG = voronoiCaustic(caustUV1, t) * 0.68 + voronoiCaustic(caustUV2, -t * 0.85) * 0.48;
+      float cB = voronoiCaustic(caustUV1 - vec2(0.042, 0.022), t) * 0.68 + voronoiCaustic(caustUV2 - vec2(0.025, 0.012), -t * 0.85) * 0.48;
+      vec3 caustics = vec3(cR, cG, cB) * vec3(0.72, 0.98, 1.0) * causticMask * 0.92;
+
+      vec3 sigma = vec3(0.032, 0.0102, 0.0044);
+      vec3 transmittance = exp(-rayLen * sigma);
+      vec3 volumeCol = mix(vec3(0.012, 0.065, 0.175), vec3(0.04, 0.44, 0.54), exp(-depth * 0.011));
+      waterAlbedo = volumeCol * (1.0 - transmittance * 0.88) + seafloorCol * transmittance;
+      waterSunEmis += caustics * transmittance;
+
+      float sssDir = pow(clamp(dot(V, normalize(-L + waterN * 0.48)), 0.0, 1.0), 3.0);
+      float sssGrazing = pow(1.0 - max(dot(waterN, V), 0.0), 2.2);
+      float sssCrest = clamp(wv.w * 0.75 + 0.25 * max(0.0, wv.z * 0.22), 0.0, 1.0);
+      waterSunEmis += vec3(0.04, 0.62, 0.56) * (sssDir * 0.55 + sssGrazing * 0.28) * sssCrest * shoreBlend * 0.65;
+
+      float bL = sampleHeightBicubicPair(uHeightTex, vWorldTile.x - 0.18, vWorldTile.y, padLimit).y;
+      float bR = sampleHeightBicubicPair(uHeightTex, vWorldTile.x + 0.18, vWorldTile.y, padLimit).y;
+      float bD = sampleHeightBicubicPair(uHeightTex, vWorldTile.x, vWorldTile.y - 0.18, padLimit).y;
+      float bU = sampleHeightBicubicPair(uHeightTex, vWorldTile.x, vWorldTile.y + 0.18, padLimit).y;
+      float bankSlope = length(vec2(bR - bL, bU - bD)) / 92.0;
+      float bankReflOcc = 1.0 - smoothstep(0.35, 1.35, bankSlope) * exp(-depth * 0.032) * 0.58;
+
+      float swashPhase = sin(depth * 0.62 - t * 3.0 + c1 * 4.2) * 0.5 + 0.5;
+      float beachSwash = smoothstep(0.56, 0.92, c2 * 0.55 + swashPhase * 0.58) * exp(-depth * 0.13) * smoothstep(0.4, 3.2, depth) * 0.62;
+      float cliffSplash = smoothstep(0.45, 0.88, c1 * 0.6 + wv.w * 0.55) * smoothstep(0.50, 1.25, bankSlope) * exp(-depth * 0.18) * smoothstep(0.4, 2.5, depth) * 0.52;
+      float windStreak = fbm2(vec2(wx * 0.008 + t * 0.18, wz * 0.022 - t * 0.12));
+      float crestCap = smoothstep(0.76, 1.05, wv.w * 0.72 + windStreak * 0.48) * depthDamp * 0.16;
+      float foam = clamp(beachSwash + cliffSplash + crestCap, 0.0, 0.76);
+      waterAlbedo = mix(waterAlbedo, vec3(0.86, 0.94, 1.0), foam);
+      waterRough = mix(0.04, 0.52, foam);
+
+      float ndv = max(dot(waterN, V), 0.0);
+      float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+      vec3 reflDir = reflect(-V, waterN);
+      reflDir.y = min(reflDir.y, -0.012);
+      vec3 rNorm = normalize(reflDir);
+      vec3 skyRefl = evaluateAtmosphere(rNorm, uSunDir.xyz);
+      vec2 rCloudUV = rNorm.xz / max(0.08, -rNorm.y + 0.12) * 0.42 + vec2(t * 0.014, -t * 0.005);
+      float rCloud = smoothstep(0.44, 0.78, fbm2(rCloudUV * vec2(1.5, 2.8)));
+      vec3 rCloudCol = mix(vec3(0.28, 0.22, 0.46), vec3(0.95, 0.46, 0.42), max(dot(rNorm, L), 0.0));
+      skyRefl = mix(skyRefl, rCloudCol * 0.82, rCloud * 0.34 * smoothstep(-0.02, -0.35, rNorm.y));
+      waterEmis += skyRefl * fresnel * bankReflOcc * (1.0 - foam * 0.78) * smoothstep(0.0, 10.0, depth) * 1.45;
+
+      float ndh = max(dot(waterN, H), 0.0);
+      float broadGlint = pow(ndh, 52.0) * 0.38;
+      float diamondSparkle = pow(ndh, 360.0) * 4.10;
+      waterSunEmis += vec3(1.0, 0.84, 0.66) * (broadGlint + diamondSparkle) * (1.0 - foam) * shoreBlend;
+    }
+
+    N = normalize(mix(landN, waterN, waterMask));
+    albedo = mix(landAlbedo, waterAlbedo, waterMask);
+    roughness = mix(landRough, waterRough, waterMask);
+    metallic = mix(landMet, waterMet, waterMask);
+    emissive += waterEmis * waterMask;
+    sunOnlyEmissive += waterSunEmis * waterMask;
   }
 
-  float infect = metaLin.g;
-  if (infect > 0.04 && !isWater) {
+  float infect = metaLin.g * (1.0 - waterMask);
+  if (infect > 0.04) {
     float vein = sin(wx * 0.032 + sin(wz * 0.025 + t) * 2.4 - t * 2.6) * 0.5 + 0.5;
     float pulse = 0.72 + 0.28 * sin(t * 4.2 + (wx + wz) * 0.01);
     vec3 virusBase = vec3(0.68, 0.05, 0.16);
@@ -1488,6 +1513,7 @@ export class WebGLVirusRenderer {
       gl.disableVertexAttribArray(2);
       gl.enableVertexAttribArray(3);
       for (const item of this.hdDrawList) {
+        if (item.castsShadow === false) continue;
         const mesh = this.hdModels[item.modelIdx];
         if (!mesh || !mesh.vbo || mesh.vertexCount === 0) continue;
         const useRot = mesh.hasRotation && item.rot !== null;
@@ -1663,7 +1689,7 @@ export class WebGLVirusRenderer {
     if (usesHDR3D) {
       if (game.mode !== 1) {
         this.syncTerrainTextures(game.terrain);
-        this.collectWorldEntitiesHD(game, a, camXf, camYf, camZf);
+        this.collectWorldEntitiesHD(game, a, camXf, camYf, camZf, aspect);
         if (doShadowMap) this.encodeShadowPass(U);
       }
 
@@ -1880,49 +1906,55 @@ export class WebGLVirusRenderer {
     }
   }
 
-  collectWorldEntitiesHD(game, a, camXf, camYf, camZf) {
+  collectWorldEntitiesHD(game, a, camXf, camYf, camZf, aspect = 1.6) {
     this.hdDrawList.length = 0;
     const terrain = game.terrain;
     const centerTx = Math.floor(camXf / 256.0);
     const centerTz = Math.floor(camZf / 256.0);
     const fracX = camXf - centerTx * 256.0;
     const fracZ = camZf - centerTz * 256.0;
+    const halfSlope = Math.max(aspect, 1.0) / 2.56;
     const radarSpin = Mat3Fixed.fromPitchYawFloat(0, (game.frame + a) * (1024.0 * Math.PI * 2.0 / 65536.0));
 
-    for (let dz = -12; dz < 30; dz++) {
+    // Full off-screen frustum coverage: near plane (rz=48) to past 100% horizon fog (rz=12200),
+    // with dynamic aspect-aware left/right margins so scenery slides smoothly on/off screen with zero pop-in!
+    for (let dz = -14; dz < 36; dz++) {
       const tz = (centerTz + dz) & 255;
       const rz = dz * 256.0 - fracZ + 3584.0;
-      if (rz < 260.0 || rz > 8400.0) continue;
-      for (let dx = -22; dx < 22; dx++) {
+      if (rz < 48.0 || rz > 12200.0) continue;
+      const maxRx = Math.max(rz, 256.0) * halfSlope + 920.0;
+      const dxHalf = Math.min(40, Math.ceil((maxRx + Math.abs(fracX)) / 256.0) + 1);
+      const inShadow = rz < 9600.0;
+      for (let dx = -dxHalf; dx <= dxHalf; dx++) {
         const tx = (centerTx + dx) & 255;
         const tb = terrain.tileMap[tz * 256 + tx];
         const obj = tb & 0x1F;
         if (obj === 0) continue;
         const rx = dx * 256.0 - fracX;
-        if (Math.abs(rx) > rz * 1.15 + 600.0) continue;
+        if (Math.abs(rx) > maxRx) continue;
 
         const groundY = this.smoothSurfaceY[tz * 256 + tx];
         if (obj !== 0x0C && groundY >= 1374.5) continue;
         const basePos = [rx, groundY - camYf, rz];
         if (obj === 0x0B) {
-          this.hdDrawList.push({ modelIdx: ModelId.radarBase, rot: null, pos: basePos, wind: [0, 0] });
-          this.hdDrawList.push({ modelIdx: ModelId.radarDish, rot: radarSpin, pos: [rx, basePos[1] - 336, rz], wind: [0, 0] });
+          this.hdDrawList.push({ modelIdx: ModelId.radarBase, rot: null, pos: basePos, wind: [0, 0], castsShadow: inShadow });
+          this.hdDrawList.push({ modelIdx: ModelId.radarDish, rot: radarSpin, pos: [rx, basePos[1] - 336, rz], wind: [0, 0], castsShadow: inShadow });
         } else if (obj === 0x0C) {
-          this.hdDrawList.push({ modelIdx: ModelId.waterBeast, rot: radarSpin, pos: basePos, wind: [0, 0] });
+          this.hdDrawList.push({ modelIdx: ModelId.waterBeast, rot: radarSpin, pos: basePos, wind: [0, 0], castsShadow: inShadow });
         } else {
           const mi = this.assets.sceneryTable[tb & 0x3F];
           if (mi !== 0xFF) {
             const windAmp = (mi === 22 || mi === 25 || mi === 38 || mi === 42) ? 24.0
               : (mi === 23 || mi === 24 || mi === 26 || mi === 39 || mi === 40 || mi === 41) ? 18.0 : 0.0;
             const wind = windAmp > 0 ? [tx * 1.37 + tz * 2.11, windAmp] : [0, 0];
-            this.hdDrawList.push({ modelIdx: mi, rot: null, pos: basePos, wind });
+            this.hdDrawList.push({ modelIdx: mi, rot: null, pos: basePos, wind, castsShadow: inShadow });
           }
         }
       }
     }
 
     // HDR Chaikin-smoothed aerodynamic ribbons for homing missiles, fighters & bombers
-    this.updateAndEmitRibbonsHD(game, a, camXf, camYf, camZf);
+    this.updateAndEmitRibbonsHD(game, a, camXf, camYf, camZf, halfSlope);
 
     if (!game.landerDead) {
       const lx = lerpWrap16(game.prevLanderX, game.landerX, a);
@@ -1932,7 +1964,7 @@ export class WebGLVirusRenderer {
       const pRad = lerpAngleRad(game.prevLanderPitch, game.landerPitch, a);
       const yRad = lerpAngleRad(game.prevLanderYaw, game.landerYaw, a);
       const rot = Mat3Fixed.fromPitchYawFloat(pRad, yRad);
-      this.hdDrawList.push({ modelIdx: ModelId.lander, rot, pos: relL, wind: [0, 0] });
+      this.hdDrawList.push({ modelIdx: ModelId.lander, rot, pos: relL, wind: [0, 0], castsShadow: true });
       if (game.landerThrusting) {
         const noz = mat3MulVec(rot, [0, 34, 0]);
         this.emitGlowQuad([relL[0] + noz[0], relL[1] + noz[1], relL[2] + noz[2]], 48.0, [1.0, 0.72, 0.25, 0.95], 3.2, 0.0, this.vertsPartAdd);
@@ -1945,8 +1977,9 @@ export class WebGLVirusRenderer {
       const ey = lerpWrap16(e.prevY, e.y, a);
       const ez = lerpWrap16(e.prevZ, e.z, a);
       const rel = this.worldToCam(ex, ey, ez, camXf, camYf, camZf);
-      if (rel[2] > 180.0 && rel[2] < 9200.0 && Math.abs(rel[0]) < 9200.0) {
-        this.hdDrawList.push({ modelIdx: e.modelId, rot: e.modelMat.toFloat3x3(), pos: rel, wind: [0, 0] });
+      const maxEx = Math.max(rel[2], 256.0) * halfSlope + 1050.0;
+      if (rel[2] > 48.0 && rel[2] < 12200.0 && Math.abs(rel[0]) < maxEx) {
+        this.hdDrawList.push({ modelIdx: e.modelId, rot: e.modelMat.toFloat3x3(), pos: rel, wind: [0, 0], castsShadow: rel[2] < 9600.0 });
       }
     }
 
@@ -1960,7 +1993,8 @@ export class WebGLVirusRenderer {
       const py = lerpWrap16(p.prevY, p.y, a);
       const pz = lerpWrap16(p.prevZ, p.z, a);
       const rel = this.worldToCam(px, py, pz, camXf, camYf, camZf);
-      if (rel[2] < 140.0 || rel[2] > 8800.0 || Math.abs(rel[0]) > 8800.0) continue;
+      const maxPx = Math.max(rel[2], 256.0) * halfSlope + 950.0;
+      if (rel[2] < 48.0 || rel[2] > 12200.0 || Math.abs(rel[0]) > maxPx) continue;
 
       if (p.kind === 'virusBomb') {
         this.hdDrawList.push({ modelIdx: ModelId.virusBomb, rot: wobbleRot, pos: rel, wind: [0, 0] });
@@ -2084,7 +2118,7 @@ export class WebGLVirusRenderer {
     }
   }
 
-  updateAndEmitRibbonsHD(game, a, camXf, camYf, camZf) {
+  updateAndEmitRibbonsHD(game, a, camXf, camYf, camZf, halfSlope = 0.75) {
     if (game.mode !== 2 && game.mode !== 3) {
       this.trailHistory.clear();
       this.lastTrailFrame = -1;
@@ -2120,7 +2154,7 @@ export class WebGLVirusRenderer {
       if (!e.active || e.modelId === null) continue;
       if (e.kind !== 8 && e.kind !== 3 && e.kind !== 4) continue;
       const rel = this.worldToCam(lerpWrap16(e.prevX, e.x, a), lerpWrap16(e.prevY, e.y, a), lerpWrap16(e.prevZ, e.z, a), camXf, camYf, camZf);
-      if (rel[2] <= 160 || rel[2] >= 9200 || Math.abs(rel[0]) >= 9200) continue;
+      if (rel[2] <= 48 || rel[2] >= 12200 || Math.abs(rel[0]) >= Math.max(rel[2], 256) * halfSlope + 1050) continue;
       const rot = e.modelMat.toFloat3x3();
       const k0 = e.id * 4, k1 = e.id * 4 + 1;
       if (e.kind === 8) {
