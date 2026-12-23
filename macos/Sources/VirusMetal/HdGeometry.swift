@@ -47,55 +47,82 @@ struct HdModelMesh {
 }
 
 enum HdGeometryBuilder {
-    /// Builds a crack-free ~52,000-triangle multi-LOD terrain mesh centered around the camera.
-    /// - Inner core: 4x4 sub-quads per tile (32 tris/tile) for silky Catmull-Rom hills & coastlines.
-    /// - Mid ring: 2x2 sub-quads per tile (8 tris/tile) with boundary stitch triangles (zero T-junctions).
-    /// - Far horizon: 1x1 quad per tile (2 tris/tile) out to 44 tiles ahead.
+    /// Builds a watertight, crack-free multi-LOD terrain mesh centered around the camera.
+    /// Power-of-2 nested rings (8x8 -> 4x4 -> 2x2 -> 1x1) with exact 2:1 edge stitching (zero T-junctions).
     static func buildTerrainGrid(device: MTLDevice) -> (buffer: MTLBuffer, vertexCount: Int) {
         var verts: [HdTerrainGridVertex] = []
-        verts.reserveCapacity(180_000)
+        verts.reserveCapacity(190_000)
 
-        func emitQuad(_ x0: Float, _ z0: Float, _ step: Float) {
-            let x1 = x0 + step
-            let z1 = z0 + step
+        @inline(__always)
+        func emitTri(_ x0: Float, _ z0: Float, _ x1: Float, _ z1: Float, _ x2: Float, _ z2: Float, _ step: Float) {
             let info = SIMD2<Float>(step, 0)
-            let p00 = HdTerrainGridVertex(tileOffset: SIMD2<Float>(x0, z0), lodInfo: info)
-            let p10 = HdTerrainGridVertex(tileOffset: SIMD2<Float>(x1, z0), lodInfo: info)
-            let p01 = HdTerrainGridVertex(tileOffset: SIMD2<Float>(x0, z1), lodInfo: info)
-            let p11 = HdTerrainGridVertex(tileOffset: SIMD2<Float>(x1, z1), lodInfo: info)
-            verts.append(p00); verts.append(p10); verts.append(p01)
-            verts.append(p10); verts.append(p11); verts.append(p01)
+            verts.append(HdTerrainGridVertex(tileOffset: SIMD2<Float>(x0, z0), lodInfo: info))
+            verts.append(HdTerrainGridVertex(tileOffset: SIMD2<Float>(x1, z1), lodInfo: info))
+            verts.append(HdTerrainGridVertex(tileOffset: SIMD2<Float>(x2, z2), lodInfo: info))
         }
 
-        // Ultra-fine foreground core (6x6 per tile = 72 tris/tile) for silky lakes & riverbanks
-        let ultraX0 = -9, ultraX1 = 9
-        let ultraZ0 = -9, ultraZ1 = 13
+        @inline(__always)
+        func lodDiv(_ dx: Int, _ dz: Int) -> Int {
+            if dx < -40 || dx >= 40 || dz < -14 || dz >= 44 { return 0 }
+            if dx >= -8 && dx < 8 && dz >= -10 && dz < 11 { return 8 }
+            if dx >= -15 && dx < 15 && dz >= -14 && dz < 18 { return 4 }
+            if dx >= -26 && dx < 26 && dz >= -14 && dz < 32 { return 2 }
+            return 1
+        }
 
-        // Inner high-detail zone (4x4 per tile): dx in -15..<15, dz in -13..<18
-        let inX0 = -15, inX1 = 15
-        let inZ0 = -13, inZ1 = 18
-
-        // Mid detail zone (2x2 per tile): dx in -26..<26, dz in -13..<32
-        let midX0 = -26, midX1 = 26
-        let midZ0 = -13, midZ1 = 32
-
-        // Far horizon zone (1x1 per tile): dx in -36..<36, dz in -13..<44
-        let farX0 = -36, farX1 = 36
-        let farZ0 = -13, farZ1 = 44
-
-        for dz in farZ0..<farZ1 {
-            for dx in farX0..<farX1 {
-                let inUltra = (dx >= ultraX0 && dx < ultraX1 && dz >= ultraZ0 && dz < ultraZ1)
-                let inInner = (dx >= inX0 && dx < inX1 && dz >= inZ0 && dz < inZ1)
-                let inMid = (dx >= midX0 && dx < midX1 && dz >= midZ0 && dz < midZ1)
-                let div: Int = inUltra ? 6 : (inInner ? 4 : (inMid ? 2 : 1))
+        for dz in (-14)..<44 {
+            for dx in (-40)..<40 {
+                let div = lodDiv(dx, dz)
                 let step = 1.0 / Float(div)
-                let bx = Float(dx)
-                let bz = Float(dz)
-                for sz in 0..<div {
-                    for sx in 0..<div {
-                        emitQuad(bx + Float(sx) * step, bz + Float(sz) * step, step)
+                let fx = Float(dx)
+                let fz = Float(dz)
+                if div == 1 {
+                    emitTri(fx, fz, fx + 1, fz, fx, fz + 1, step)
+                    emitTri(fx + 1, fz, fx + 1, fz + 1, fx, fz + 1, step)
+                    continue
+                }
+                let nB = lodDiv(dx, dz - 1)
+                let nT = lodDiv(dx, dz + 1)
+                let nL = lodDiv(dx - 1, dz)
+                let nR = lodDiv(dx + 1, dz)
+                let coarseB = nB > 0 && nB < div
+                let coarseT = nT > 0 && nT < div
+                let coarseL = nL > 0 && nL < div
+                let coarseR = nR > 0 && nR < div
+
+                var bz = 0
+                while bz < div {
+                    var bx = 0
+                    while bx < div {
+                        let x0 = fx + Float(bx) * step, x1 = x0 + step, x2 = x0 + 2.0 * step
+                        let z0 = fz + Float(bz) * step, z1 = z0 + step, z2 = z0 + 2.0 * step
+                        if bz == 0 && coarseB {
+                            emitTri(x0, z0, x2, z0, x1, z1, step)
+                        } else {
+                            emitTri(x0, z0, x1, z0, x1, z1, step)
+                            emitTri(x1, z0, x2, z0, x1, z1, step)
+                        }
+                        if bx + 2 == div && coarseR {
+                            emitTri(x2, z0, x2, z2, x1, z1, step)
+                        } else {
+                            emitTri(x2, z0, x2, z1, x1, z1, step)
+                            emitTri(x2, z1, x2, z2, x1, z1, step)
+                        }
+                        if bz + 2 == div && coarseT {
+                            emitTri(x2, z2, x0, z2, x1, z1, step)
+                        } else {
+                            emitTri(x2, z2, x1, z2, x1, z1, step)
+                            emitTri(x1, z2, x0, z2, x1, z1, step)
+                        }
+                        if bx == 0 && coarseL {
+                            emitTri(x0, z2, x0, z0, x1, z1, step)
+                        } else {
+                            emitTri(x0, z2, x0, z1, x1, z1, step)
+                            emitTri(x0, z1, x0, z0, x1, z1, step)
+                        }
+                        bx += 2
                     }
+                    bz += 2
                 }
             }
         }
